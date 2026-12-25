@@ -1,26 +1,101 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bg-canvas: #0b0b10;
+  --bg-surface: #15151e;
+  --bg-surface-hover: #1b1b27;
+  --bg-elevated: #1d1d29;
+  --border-subtle: #242433;
+  --border-strong: #323247;
+  --accent-primary: #7c3aed;
+  --accent-deep: #4c1d95;
+  --accent-soft: #a78bfa;
+  --text-primary: #f5f5fa;
+  --text-secondary: #a1a1b5;
+  --text-muted: #6e6e85;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-surface-hover: var(--bg-surface-hover);
+  --color-elevated: var(--bg-elevated);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+  --color-accent-primary: var(--accent-primary);
+  --color-accent-deep: var(--accent-deep);
+  --font-sans: var(--font-plus-jakarta), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html,
+body {
+  background-color: #0b0b10;
+  color: #f5f5fa;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-image: radial-gradient(
+    ellipse 80% 50% at 50% -15%,
+    rgba(124, 58, 237, 0.12),
+    transparent 60%
+  );
+  background-attachment: fixed;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-gradient {
+  background: linear-gradient(135deg, #3b1378 0%, #5b21b6 48%, #7c3aed 100%);
+}
+
+.surface-card {
+  background-color: #15151e;
+  border: 1px solid #242433;
+}
+
+.privacy-blur {
+  filter: blur(7px);
+  user-select: none;
+  transition: filter 180ms ease;
+}
+
+.privacy-clear {
+  filter: blur(0);
+  transition: filter 180ms ease;
+}
+
+/* Custom dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0b0b10;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2b2b3d;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3d3d56;
+}
+
+/* Native date/select dark theme fix */
+input[type='date']::-webkit-calendar-picker-indicator {
+  filter: invert(0.8);
+  cursor: pointer;
+}
+
+select option {
+  background-color: #15151e;
+  color: #f5f5fa;
 }
