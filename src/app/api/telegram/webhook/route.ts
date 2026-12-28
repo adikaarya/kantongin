@@ -3,24 +3,33 @@ import { safeEqual } from '@/lib/auth';
 import { buildBucketSummaries } from '@/lib/dashboard-helpers';
 import {
   formatIDR,
+  getActiveBudgetCycle,
   getBucketLabel,
   getCreditUsage,
+  getDaysUntilDueDay,
   getJakartaDateString,
-  getJakartaMonthYear,
-  getRemainingDaysInMonth,
+  isLiquidWalletType,
+  parseIndonesianAmount,
 } from '@/lib/format';
 import {
+  isAmbiguousShopeeText,
   matchCategoryExactOrPartial,
   matchWalletByName,
   routeTelegramMessageWithGemini,
+  type ActivePendingDraftContext,
+  type AmbiguityPrompt,
+  type MatchedTransactionDraft,
   type RecentTransactionContext,
 } from '@/lib/gemini-parser';
+import { fetchActiveCycleBudgetData, getBudgetCycleStartDay } from '@/lib/settings-server';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import {
   answerCallbackQuery,
   editTelegramMessage,
   escapeHtml,
   sendTelegramMessage,
+  type TelegramInlineButton,
+  type TelegramReplyMarkup,
 } from '@/lib/telegram';
 import type {
   BotActionType,
@@ -28,7 +37,7 @@ import type {
   BucketType,
   Category,
   DailyCashflow,
-  MonthlyBudgetProgress,
+  Installment,
   Transaction,
   Wallet,
   WalletBalance,
@@ -68,13 +77,150 @@ function shortenLabel(input: string, maxLen = 22): string {
   return `${clean.slice(0, maxLen - 1)}…`;
 }
 
-function parseCallbackData(data: string): { action: string; targetId: string } {
-  const sep = data.indexOf(':');
-  if (sep === -1) return { action: data, targetId: '' };
+function parseCallbackData(data: string): { action: string; targetId: string; extra: string } {
+  const parts = data.split(':');
   return {
-    action: data.slice(0, sep),
-    targetId: data.slice(sep + 1),
+    action: parts[0] ?? '',
+    targetId: parts[1] ?? '',
+    extra: parts.slice(2).join(':'),
   };
+}
+
+function buildPendingTransactionKeyboard(txId: string): TelegramReplyMarkup {
+  return {
+    inline_keyboard: [
+      [
+        { text: '✅ Setujui', callback_data: `approve:${txId}` },
+        { text: '❌ Buang', callback_data: `discard:${txId}` },
+      ],
+      [{ text: '✏️ Ganti Dompet', callback_data: `chg_w:${txId}` }],
+    ],
+  };
+}
+
+function formatTransactionDraftCard(
+  draft: {
+    title: string;
+    amount: number;
+    type: 'expense' | 'income' | 'transfer';
+    wallet_name: string;
+    destination_wallet_name?: string | null;
+    category_name?: string | null;
+    transaction_date: string;
+    ai_note?: string | null;
+  },
+  header = '🧾 Draf Transaksi Terdeteksi'
+): string {
+  const typeLabel =
+    draft.type === 'income'
+      ? '💚 Pemasukan'
+      : draft.type === 'transfer'
+        ? '🔄 Transfer'
+        : '💸 Pengeluaran';
+
+  const walletLine =
+    draft.type === 'transfer' && draft.destination_wallet_name
+      ? `${escapeHtml(draft.wallet_name)} → ${escapeHtml(draft.destination_wallet_name)}`
+      : escapeHtml(draft.wallet_name);
+
+  const lines = [
+    `<b>${header}</b>`,
+    '',
+    `<b>Judul:</b> ${escapeHtml(draft.title)}`,
+    `<b>Nominal:</b> ${formatIDR(Number(draft.amount))}`,
+    `<b>Tipe:</b> ${typeLabel}`,
+    `<b>Dompet:</b> ${walletLine}`,
+    ...(draft.category_name ? [`<b>Kategori:</b> ${escapeHtml(draft.category_name)}`] : []),
+    `<b>Tanggal:</b> ${draft.transaction_date}`,
+    ...(draft.ai_note ? [`\n<i>🤖 ${escapeHtml(draft.ai_note)}</i>`] : []),
+  ];
+
+  return lines.join('\n');
+}
+
+function formatDueHint(dueDay: number, today: string): string {
+  const daysLeft = getDaysUntilDueDay(dueDay, today);
+  if (daysLeft === 0) return 'hari ini';
+  if (daysLeft <= 3) return `H-${daysLeft}`;
+  return `${daysLeft} hari lagi`;
+}
+
+async function buildNegativeBalanceWarning(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  walletIds: Array<string | null | undefined>
+): Promise<{ html: string; button: TelegramInlineButton } | null> {
+  const uniqueIds = Array.from(new Set(walletIds.filter((id): id is string => Boolean(id))));
+  if (uniqueIds.length === 0) return null;
+
+  const { data, error } = await supabase
+    .from('wallet_balances')
+    .select('id, name, type, current_balance')
+    .in('id', uniqueIds);
+
+  if (error || !data) return null;
+
+  const negative = (data as Array<Pick<WalletBalance, 'id' | 'name' | 'type' | 'current_balance'>>).filter(
+    (w) => isLiquidWalletType(w.type) && Number(w.current_balance ?? 0) < 0
+  );
+
+  if (negative.length === 0) return null;
+
+  const lines = [
+    '',
+    '',
+    '🚨 <b>[PRIORITAS 1] Saldo Dompet Kas Negatif!</b>',
+    ...negative.map(
+      (w) => `• <b>${escapeHtml(w.name)}</b>: ${formatIDR(Number(w.current_balance ?? 0))}`
+    ),
+    '<i>Cek apakah kamu lupa mencatat top-up/transfer masuk, atau perlu rekonsiliasi saldo.</i>',
+  ];
+
+  return {
+    html: lines.join('\n'),
+    button: { text: '💰 Cek /saldo', callback_data: 'cmd_saldo:1' },
+  };
+}
+
+async function sendSaldoSummary(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  chatId: number | string
+) {
+  const { data, error } = await supabase
+    .from('wallet_balances')
+    .select('*')
+    .order('name', { ascending: true });
+
+  if (error) {
+    await sendTelegramMessage(chatId, `Gagal mengambil saldo: ${escapeHtml(error.message)}`);
+    return;
+  }
+
+  const wallets = (data ?? []) as WalletBalance[];
+  const liquid = wallets.filter((w) => isLiquidWalletType(w.type));
+  const credits = wallets.filter((w) => w.type === 'credit_card' || w.type === 'paylater');
+  const totalLiquid = liquid.reduce((sum, w) => sum + Number(w.current_balance ?? 0), 0);
+
+  const lines: string[] = ['<b>💰 Ringkasan Saldo Kantongin</b>', ''];
+  lines.push('<b>Bank &amp; E-Wallet</b>');
+  for (const w of liquid) {
+    const bal = Number(w.current_balance ?? 0);
+    const flag = bal < 0 ? ' 🚨' : '';
+    lines.push(`• ${escapeHtml(w.name)}: <b>${formatIDR(bal)}</b>${flag}`);
+  }
+  lines.push(`Total Dana Cair: <b>${formatIDR(totalLiquid)}</b>`);
+
+  if (credits.length > 0) {
+    lines.push('', '<b>Kartu Kredit &amp; PayLater</b>');
+    for (const w of credits) {
+      const { used, remaining, limit } = getCreditUsage(w);
+      const dueSuffix = w.due_date ? ` • JT tgl ${w.due_date}` : '';
+      lines.push(
+        `• ${escapeHtml(w.name)}: terpakai ${formatIDR(used)} • sisa limit <b>${formatIDR(remaining)}</b> (dari ${formatIDR(limit)})${dueSuffix}`
+      );
+    }
+  }
+
+  await sendTelegramMessage(chatId, lines.join('\n'));
 }
 
 function findMatchingTransaction(
@@ -141,6 +287,275 @@ async function createPendingAction(
   return { id: String(data.id) };
 }
 
+async function loadTransactionCardData(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  txId: string
+): Promise<{ html: string } | null> {
+  const [txRes, walletsRes, categoriesRes] = await Promise.all([
+    supabase.from('transactions').select('*').eq('id', txId).maybeSingle(),
+    supabase.from('wallets').select('id, name'),
+    supabase.from('categories').select('id, name'),
+  ]);
+
+  if (txRes.error || !txRes.data) return null;
+  const tx = txRes.data as Transaction;
+  const walletMap = new Map(
+    ((walletsRes.data ?? []) as Array<{ id: string; name: string }>).map((w) => [w.id, w.name])
+  );
+  const categoryMap = new Map(
+    ((categoriesRes.data ?? []) as Array<{ id: string; name: string }>).map((c) => [c.id, c.name])
+  );
+
+  const html = formatTransactionDraftCard({
+    title: tx.title,
+    amount: Number(tx.amount),
+    type: tx.type,
+    wallet_name: walletMap.get(tx.wallet_id) ?? 'Dompet',
+    destination_wallet_name: tx.destination_wallet_id
+      ? (walletMap.get(tx.destination_wallet_id) ?? null)
+      : null,
+    category_name: tx.category_id ? (categoryMap.get(tx.category_id) ?? null) : null,
+    transaction_date: tx.transaction_date,
+    ai_note: tx.ai_note,
+  });
+
+  return { html };
+}
+
+async function sendAmbiguityPrompt(params: {
+  supabase: ReturnType<typeof getSupabaseAdmin>;
+  chatId: number | string;
+  ambiguity: AmbiguityPrompt;
+  draft: MatchedTransactionDraft;
+  rawInput: string;
+  reviseTransactionId?: string | null;
+}) {
+  const { supabase, chatId, ambiguity, draft, rawInput, reviseTransactionId } = params;
+  const pending = await createPendingAction(supabase, 'resolve_ambiguity', {
+    field: ambiguity.field,
+    options: ambiguity.options,
+    question: ambiguity.question,
+    draft,
+    raw_input: rawInput,
+    revise_transaction_id: reviseTransactionId ?? null,
+  });
+
+  if ('error' in pending) {
+    await sendTelegramMessage(chatId, `Gagal menyiapkan klarifikasi: ${escapeHtml(pending.error)}`);
+    return;
+  }
+
+  const rows: TelegramInlineButton[][] = [];
+  for (let i = 0; i < ambiguity.options.length; i += 2) {
+    const chunk = ambiguity.options.slice(i, i + 2).map((opt, offset) => ({
+      text: shortenLabel(opt, 24),
+      callback_data: `amb:${pending.id}:${i + offset}`,
+    }));
+    rows.push(chunk);
+  }
+  rows.push([{ text: '❌ Batal', callback_data: `act_no:${pending.id}` }]);
+
+  const lines = [
+    '<b>❓ Mohon Konfirmasi Dompet</b>',
+    '',
+    escapeHtml(ambiguity.question),
+    '',
+    `<i>Draf: ${escapeHtml(draft.title)} — ${formatIDR(draft.amount)} (${draft.transaction_date})</i>`,
+  ];
+
+  await sendTelegramMessage(chatId, lines.join('\n'), {
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+async function handleManualCommand(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  chatId: number | string,
+  rawText: string
+) {
+  const afterCommand = rawText.replace(/^\/manual(@\w+)?\s*/i, '').trim();
+  const usageMsg = [
+    '<b>Format /manual (tanpa AI):</b>',
+    '• <code>/manual keluar | &lt;nominal&gt; | &lt;dompet&gt; | &lt;kategori&gt; | &lt;judul&gt;</code>',
+    '• <code>/manual masuk | &lt;nominal&gt; | &lt;dompet&gt; | &lt;kategori&gt; | &lt;judul&gt;</code>',
+    '• <code>/manual transfer | &lt;nominal&gt; | &lt;dompet_asal&gt; | &lt;dompet_tujuan&gt; | &lt;judul&gt;</code>',
+    '',
+    'Contoh: <code>/manual keluar | 25k | BCA | Makan | Mie Ayam</code>',
+    'Contoh: <code>/manual transfer | 1,2jt | BCA | SPayLater | Bayar tagihan</code>',
+  ].join('\n');
+
+  if (!afterCommand) {
+    await sendTelegramMessage(chatId, usageMsg);
+    return;
+  }
+
+  const parts = afterCommand.split('|').map((p) => p.trim());
+  if (parts.length < 4) {
+    await sendTelegramMessage(chatId, `⚠️ Argumen kurang lengkap.\n\n${usageMsg}`);
+    return;
+  }
+
+  const kindRaw = parts[0].toLowerCase();
+  const txType: 'expense' | 'income' | 'transfer' | null =
+    kindRaw === 'keluar' || kindRaw === 'expense'
+      ? 'expense'
+      : kindRaw === 'masuk' || kindRaw === 'income'
+        ? 'income'
+        : kindRaw === 'transfer' || kindRaw === 'tf'
+          ? 'transfer'
+          : null;
+
+  if (!txType) {
+    await sendTelegramMessage(
+      chatId,
+      `⚠️ Tipe <b>${escapeHtml(parts[0])}</b> tidak dikenal. Gunakan <code>keluar</code>, <code>masuk</code>, atau <code>transfer</code>.\n\n${usageMsg}`
+    );
+    return;
+  }
+
+  const amount = parseIndonesianAmount(parts[1]);
+  if (!amount || amount <= 0) {
+    await sendTelegramMessage(
+      chatId,
+      `⚠️ Nominal <b>${escapeHtml(parts[1])}</b> tidak valid. Contoh: <code>25000</code>, <code>25.000</code>, <code>25k</code>, <code>1,2jt</code>.`
+    );
+    return;
+  }
+
+  const [walletsRes, categoriesRes] = await Promise.all([
+    supabase.from('wallets').select('*').order('name', { ascending: true }),
+    supabase.from('categories').select('*').order('name', { ascending: true }),
+  ]);
+
+  if (walletsRes.error || categoriesRes.error) {
+    await sendTelegramMessage(chatId, 'Gagal memuat daftar dompet/kategori dari database.');
+    return;
+  }
+
+  const wallets = (walletsRes.data ?? []) as Wallet[];
+  const categories = (categoriesRes.data ?? []) as Category[];
+
+  const walletRaw = parts[2];
+  if (isAmbiguousShopeeText(walletRaw)) {
+    await sendTelegramMessage(
+      chatId,
+      `⚠️ Dompet <b>${escapeHtml(walletRaw)}</b> ambigu. Tulis jelas <code>ShopeePay</code> atau <code>SPayLater</code>.`
+    );
+    return;
+  }
+  const sourceWallet = matchWalletByName(walletRaw, wallets);
+  if (!sourceWallet) {
+    const list = wallets.map((w) => w.name).join(', ') || '(kosong)';
+    await sendTelegramMessage(
+      chatId,
+      `⚠️ Dompet <b>${escapeHtml(walletRaw)}</b> tidak ditemukan.\nDompet tersedia: ${escapeHtml(list)}`
+    );
+    return;
+  }
+
+  let destinationWallet: Wallet | null = null;
+  let matchedCategory: Category | null = null;
+  const title = (parts[4] ?? '').trim() || `Manual ${txType === 'income' ? 'Pemasukan' : txType === 'transfer' ? 'Transfer' : 'Pengeluaran'}`;
+
+  if (txType === 'transfer') {
+    const destRaw = parts[3];
+    if (isAmbiguousShopeeText(destRaw)) {
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ Dompet tujuan <b>${escapeHtml(destRaw)}</b> ambigu. Tulis jelas <code>ShopeePay</code> atau <code>SPayLater</code>.`
+      );
+      return;
+    }
+    destinationWallet = matchWalletByName(destRaw, wallets);
+    if (!destinationWallet) {
+      const list = wallets.map((w) => w.name).join(', ') || '(kosong)';
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ Dompet tujuan <b>${escapeHtml(destRaw)}</b> tidak ditemukan.\nDompet tersedia: ${escapeHtml(list)}`
+      );
+      return;
+    }
+    if (destinationWallet.id === sourceWallet.id) {
+      await sendTelegramMessage(chatId, '⚠️ Dompet asal dan tujuan tidak boleh sama.');
+      return;
+    }
+  } else {
+    const catRaw = parts[3];
+    const pool =
+      txType === 'income'
+        ? categories.filter((c) => c.bucket === 'pemasukan')
+        : categories.filter((c) => c.bucket !== 'pemasukan');
+    matchedCategory = matchCategoryExactOrPartial(catRaw, pool) ?? matchCategoryExactOrPartial(catRaw, categories);
+    if (!matchedCategory && catRaw && catRaw !== '-') {
+      const list = pool.map((c) => c.name).join(', ') || '(kosong)';
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ Kategori <b>${escapeHtml(catRaw)}</b> tidak ditemukan.\nKategori tersedia: ${escapeHtml(list)}`
+      );
+      return;
+    }
+  }
+
+  const today = getJakartaDateString();
+  const { data: inserted, error: insertError } = await supabase
+    .from('transactions')
+    .insert({
+      title: title.slice(0, 120),
+      amount,
+      type: txType,
+      wallet_id: sourceWallet.id,
+      destination_wallet_id: destinationWallet?.id ?? null,
+      category_id: matchedCategory?.id ?? null,
+      transaction_date: today,
+      status: 'approved',
+      source: 'telegram',
+      raw_input: rawText,
+      ai_note: 'Dicatat manual via /manual (tanpa AI)',
+    })
+    .select('id')
+    .single();
+
+  if (insertError || !inserted) {
+    await sendTelegramMessage(
+      chatId,
+      `Gagal menyimpan transaksi manual: ${escapeHtml(insertError?.message ?? 'Unknown error')}`
+    );
+    return;
+  }
+
+  const walletLine =
+    txType === 'transfer' && destinationWallet
+      ? `${escapeHtml(sourceWallet.name)} → ${escapeHtml(destinationWallet.name)}`
+      : escapeHtml(sourceWallet.name);
+  const typeLabel =
+    txType === 'income' ? '💚 Pemasukan' : txType === 'transfer' ? '🔄 Transfer' : '💸 Pengeluaran';
+
+  let reply = [
+    '<b>✅ Transaksi Manual Tersimpan</b>',
+    '',
+    `<b>Judul:</b> ${escapeHtml(title)}`,
+    `<b>Nominal:</b> ${formatIDR(amount)}`,
+    `<b>Tipe:</b> ${typeLabel}`,
+    `<b>Dompet:</b> ${walletLine}`,
+    ...(matchedCategory ? [`<b>Kategori:</b> ${escapeHtml(matchedCategory.name)}`] : []),
+    `<b>Tanggal:</b> ${today}`,
+  ].join('\n');
+
+  const negWarning = await buildNegativeBalanceWarning(supabase, [
+    sourceWallet.id,
+    destinationWallet?.id,
+  ]);
+  if (negWarning) {
+    reply += negWarning.html;
+    await sendTelegramMessage(chatId, reply, {
+      reply_markup: { inline_keyboard: [[negWarning.button]] },
+    });
+    return;
+  }
+
+  await sendTelegramMessage(chatId, reply);
+}
+
 export async function POST(request: Request) {
   // 1. Validate secret webhook header
   const expectedSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
@@ -167,51 +582,297 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    const { action, targetId } = parseCallbackData(cb.data ?? '');
+    const { action, targetId, extra } = parseCallbackData(cb.data ?? '');
     const originalText = cb.message?.text
       ? escapeHtml(cb.message.text)
       : '<b>Kantongin Bot</b>';
 
-    const editIfPossible = async (html: string) => {
+    const editIfPossible = async (html: string, replyMarkup?: TelegramReplyMarkup) => {
       if (cb.message) {
-        await editTelegramMessage(cb.message.chat.id, cb.message.message_id, html);
+        await editTelegramMessage(cb.message.chat.id, cb.message.message_id, html, replyMarkup);
       }
     };
 
     try {
       const supabase = getSupabaseAdmin();
 
-      // 2a. Transaction approve / discard (existing flow)
+      // 2a. Quick /saldo button callback
+      if (action === 'cmd_saldo') {
+        await answerCallbackQuery(cb.id, 'Memuat saldo...');
+        if (cb.message) {
+          await sendSaldoSummary(supabase, cb.message.chat.id);
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // 2b. Transaction approve / discard
       if (action === 'approve' || action === 'discard') {
         if (!targetId) {
           await answerCallbackQuery(cb.id, 'ID transaksi tidak valid.');
           return NextResponse.json({ ok: true });
         }
         const nextStatus = action === 'approve' ? 'approved' : 'discarded';
-        const { error } = await supabase
+        const { data: updatedTx, error } = await supabase
           .from('transactions')
           .update({ status: nextStatus })
-          .eq('id', targetId);
+          .eq('id', targetId)
+          .select('id, wallet_id, destination_wallet_id')
+          .maybeSingle();
 
-        if (error) {
+        if (error || !updatedTx) {
           await answerCallbackQuery(cb.id, 'Gagal memperbarui transaksi.');
           return NextResponse.json({ ok: true });
         }
 
-        const statusLine =
+        let statusLine =
           action === 'approve'
             ? '\n\n✅ Disetujui &amp; tersimpan di Kantongin'
             : '\n\n🗑️ Transaksi dibuang';
+        let replyMarkup: TelegramReplyMarkup | undefined;
+
+        if (action === 'approve') {
+          const negWarning = await buildNegativeBalanceWarning(supabase, [
+            updatedTx.wallet_id as string | null,
+            updatedTx.destination_wallet_id as string | null,
+          ]);
+          if (negWarning) {
+            statusLine += negWarning.html;
+            replyMarkup = { inline_keyboard: [[negWarning.button]] };
+          }
+        }
 
         await answerCallbackQuery(
           cb.id,
           action === 'approve' ? 'Transaksi disetujui!' : 'Transaksi dibuang.'
         );
-        await editIfPossible(`${originalText}${statusLine}`);
+        await editIfPossible(`${originalText}${statusLine}`, replyMarkup);
         return NextResponse.json({ ok: true });
       }
 
-      // 2b. Quick delete transaction button from /recent
+      // 2c. Open quick wallet switcher for pending transaction
+      if (action === 'chg_w') {
+        if (!targetId) {
+          await answerCallbackQuery(cb.id, 'ID transaksi tidak valid.');
+          return NextResponse.json({ ok: true });
+        }
+        const [card, walletsRes] = await Promise.all([
+          loadTransactionCardData(supabase, targetId),
+          supabase
+            .from('wallets')
+            .select('id, name')
+            .order('name', { ascending: true })
+            .order('id', { ascending: true }),
+        ]);
+
+        if (!card || walletsRes.error) {
+          await answerCallbackQuery(cb.id, 'Gagal memuat daftar dompet.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const walletList = (walletsRes.data ?? []) as Array<{ id: string; name: string }>;
+        const rows: TelegramInlineButton[][] = [];
+        for (let i = 0; i < walletList.length; i += 2) {
+          rows.push(
+            walletList.slice(i, i + 2).map((w, offset) => ({
+              text: shortenLabel(w.name, 20),
+              callback_data: `sw:${targetId}:${i + offset}`,
+            }))
+          );
+        }
+        rows.push([{ text: '↩️ Kembali', callback_data: `back_tx:${targetId}` }]);
+
+        await answerCallbackQuery(cb.id, 'Pilih dompet baru');
+        await editIfPossible(
+          `${card.html}\n\n<i>Pilih dompet baru di bawah:</i>`,
+          { inline_keyboard: rows }
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      // 2d. Apply swapped wallet to pending transaction
+      if (action === 'sw') {
+        const walletIdx = Number(extra);
+        if (!targetId || !Number.isInteger(walletIdx) || walletIdx < 0) {
+          await answerCallbackQuery(cb.id, 'Pilihan dompet tidak valid.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const { data: walletsData, error: wErr } = await supabase
+          .from('wallets')
+          .select('id, name')
+          .order('name', { ascending: true })
+          .order('id', { ascending: true });
+
+        const walletList = (walletsData ?? []) as Array<{ id: string; name: string }>;
+        const chosen = walletList[walletIdx];
+        if (wErr || !chosen) {
+          await answerCallbackQuery(cb.id, 'Dompet tidak ditemukan.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const { error: updErr } = await supabase
+          .from('transactions')
+          .update({ wallet_id: chosen.id })
+          .eq('id', targetId);
+
+        if (updErr) {
+          await answerCallbackQuery(cb.id, 'Gagal mengganti dompet.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const card = await loadTransactionCardData(supabase, targetId);
+        await answerCallbackQuery(cb.id, `Dompet diubah ke ${chosen.name}`);
+        if (card) {
+          await editIfPossible(card.html, buildPendingTransactionKeyboard(targetId));
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // 2e. Return from wallet switcher to pending confirmation card
+      if (action === 'back_tx') {
+        const card = await loadTransactionCardData(supabase, targetId);
+        await answerCallbackQuery(cb.id);
+        if (card) {
+          await editIfPossible(card.html, buildPendingTransactionKeyboard(targetId));
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // 2f. Resolve ambiguity inline button
+      if (action === 'amb') {
+        const optionIdx = Number(extra);
+        if (!targetId || !Number.isInteger(optionIdx) || optionIdx < 0) {
+          await answerCallbackQuery(cb.id, 'Pilihan tidak valid.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const { data: pending, error: fetchErr } = await supabase
+          .from('bot_pending_actions')
+          .select('*')
+          .eq('id', targetId)
+          .maybeSingle();
+
+        if (fetchErr || !pending) {
+          await answerCallbackQuery(cb.id, 'Aksi klarifikasi tidak ditemukan.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const row = pending as BotPendingAction;
+        if (row.status !== 'pending' || row.action_type !== 'resolve_ambiguity') {
+          await answerCallbackQuery(cb.id, 'Klarifikasi ini sudah diproses.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const payload = (row.payload ?? {}) as Record<string, unknown>;
+        const options = Array.isArray(payload.options) ? (payload.options as string[]) : [];
+        const chosenOption = options[optionIdx];
+        if (!chosenOption) {
+          await answerCallbackQuery(cb.id, 'Opsi dompet tidak valid.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const { data: walletsData } = await supabase
+          .from('wallets')
+          .select('*')
+          .order('name', { ascending: true });
+        const wallets = (walletsData ?? []) as Wallet[];
+        const chosenWallet =
+          wallets.find((w) => w.name.toLowerCase() === chosenOption.toLowerCase()) ??
+          matchWalletByName(chosenOption, wallets);
+
+        if (!chosenWallet) {
+          await answerCallbackQuery(cb.id, `Dompet ${chosenOption} tidak ditemukan.`);
+          return NextResponse.json({ ok: true });
+        }
+
+        const field =
+          payload.field === 'destination_wallet' ? 'destination_wallet' : 'wallet';
+        const draft = (payload.draft ?? {}) as MatchedTransactionDraft;
+        const rawInput = String(payload.raw_input ?? '');
+        const reviseTxId =
+          typeof payload.revise_transaction_id === 'string' && payload.revise_transaction_id
+            ? payload.revise_transaction_id
+            : null;
+
+        const nextDraft: MatchedTransactionDraft = { ...draft };
+        if (field === 'destination_wallet') {
+          nextDraft.destination_wallet_id = chosenWallet.id;
+          nextDraft.destination_wallet_name = chosenWallet.name;
+          nextDraft.type = 'transfer';
+          nextDraft.category_id = null;
+          nextDraft.category_name = null;
+        } else {
+          nextDraft.wallet_id = chosenWallet.id;
+          nextDraft.wallet_name = chosenWallet.name;
+        }
+
+        let txId: string;
+        if (reviseTxId) {
+          const { error: updErr } = await supabase
+            .from('transactions')
+            .update({
+              title: nextDraft.title,
+              amount: nextDraft.amount,
+              type: nextDraft.type,
+              wallet_id: nextDraft.wallet_id,
+              destination_wallet_id: nextDraft.destination_wallet_id,
+              category_id: nextDraft.category_id,
+              transaction_date: nextDraft.transaction_date,
+              ai_note: nextDraft.ai_note,
+            })
+            .eq('id', reviseTxId);
+          if (updErr) {
+            await answerCallbackQuery(cb.id, 'Gagal memperbarui draf transaksi.');
+            return NextResponse.json({ ok: true });
+          }
+          txId = reviseTxId;
+        } else {
+          const { data: inserted, error: insErr } = await supabase
+            .from('transactions')
+            .insert({
+              title: nextDraft.title,
+              amount: nextDraft.amount,
+              type: nextDraft.type,
+              wallet_id: nextDraft.wallet_id,
+              destination_wallet_id: nextDraft.destination_wallet_id,
+              category_id: nextDraft.category_id,
+              transaction_date: nextDraft.transaction_date,
+              status: 'pending',
+              source: 'telegram',
+              raw_input: rawInput,
+              ai_note: nextDraft.ai_note,
+            })
+            .select('id')
+            .single();
+
+          if (insErr || !inserted) {
+            await answerCallbackQuery(cb.id, 'Gagal menyimpan draf transaksi.');
+            return NextResponse.json({ ok: true });
+          }
+          txId = String(inserted.id);
+        }
+
+        await supabase
+          .from('bot_pending_actions')
+          .update({ status: 'confirmed' })
+          .eq('id', targetId);
+
+        await answerCallbackQuery(cb.id, `Dipilih: ${chosenWallet.name}`);
+        await editIfPossible(`${originalText}\n\n✅ <b>Dipilih:</b> ${escapeHtml(chosenWallet.name)}`);
+
+        if (cb.message) {
+          const cardHtml = formatTransactionDraftCard(
+            nextDraft,
+            reviseTxId ? '✏️ Draf Transaksi Diperbarui' : '🧾 Draf Transaksi Terdeteksi'
+          );
+          await sendTelegramMessage(cb.message.chat.id, cardHtml, {
+            reply_markup: buildPendingTransactionKeyboard(txId),
+          });
+        }
+        return NextResponse.json({ ok: true });
+      }
+
+      // 2g. Quick delete transaction button from /recent
       if (action === 'act_del_tx') {
         if (!targetId) {
           await answerCallbackQuery(cb.id, 'ID transaksi tidak valid.');
@@ -246,7 +907,7 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      // 2c. Cancel pending bot action
+      // 2h. Cancel pending bot action
       if (action === 'act_no') {
         if (!targetId) {
           await answerCallbackQuery(cb.id, 'ID aksi tidak valid.');
@@ -284,7 +945,7 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      // 2d. Confirm & execute pending bot action
+      // 2i. Confirm & execute pending bot action
       if (action === 'act_ok') {
         if (!targetId) {
           await answerCallbackQuery(cb.id, 'ID aksi tidak valid.');
@@ -313,7 +974,7 @@ export async function POST(request: Request) {
 
         if (row.action_type === 'update_budget') {
           const category_id = String(payload.category_id ?? '');
-          const month_year = String(payload.month_year ?? getJakartaMonthYear());
+          const month_year = String(payload.month_year ?? '');
           const limit_amount = Math.round(Number(payload.limit_amount ?? 0));
           const category_name = String(payload.category_name ?? 'Kategori');
 
@@ -397,7 +1058,6 @@ export async function POST(request: Request) {
           const delta = Number(payload.delta ?? 0);
           const target_balance = Number(payload.target_balance ?? 0);
 
-          // Re-read fresh initial_balance before applying delta
           const { data: walletRow, error: wFetchErr } = await supabase
             .from('wallets')
             .select('initial_balance')
@@ -425,6 +1085,38 @@ export async function POST(request: Request) {
           }
           toastText = 'Saldo dikoreksi!';
           statusLine = `\n\n✅ <b>Saldo ${escapeHtml(wallet_name)} diperbarui ke ${formatIDR(target_balance)}</b> (delta ${formatIDR(delta, { signed: true })})`;
+        } else if (row.action_type === 'create_installment') {
+          const name = String(payload.name ?? '').trim();
+          const wallet_id = String(payload.wallet_id ?? '').trim();
+          const total_amount = Math.round(Number(payload.total_amount ?? 0));
+          const monthly_amount = Math.round(Number(payload.monthly_amount ?? 0));
+          const total_months = Math.max(1, Math.round(Number(payload.total_months ?? 1)));
+          const paid_months = Math.min(total_months, Math.max(0, Math.round(Number(payload.paid_months ?? 0))));
+          const due_day = Math.min(31, Math.max(1, Math.round(Number(payload.due_day ?? 1))));
+          const notes = typeof payload.notes === 'string' && payload.notes.trim() ? payload.notes.trim() : null;
+          const status = paid_months >= total_months ? 'paid_off' : 'active';
+
+          const { error: insErr } = await supabase.from('installments').insert({
+            name,
+            wallet_id,
+            total_amount,
+            monthly_amount,
+            total_months,
+            paid_months,
+            due_day,
+            status,
+            notes,
+          });
+
+          if (insErr) {
+            await answerCallbackQuery(cb.id, 'Gagal menyimpan cicilan.');
+            await editIfPossible(
+              `${originalText}\n\n⚠️ <b>Gagal:</b> ${escapeHtml(insErr.message)}`
+            );
+            return NextResponse.json({ ok: true });
+          }
+          toastText = 'Cicilan disimpan!';
+          statusLine = `\n\n✅ <b>Cicilan ditambahkan:</b> ${escapeHtml(name)} (${formatIDR(monthly_amount)}/bln × ${total_months} bln, JT tgl ${due_day})`;
         } else {
           await answerCallbackQuery(cb.id, 'Tipe aksi tidak didukung.');
           return NextResponse.json({ ok: true });
@@ -475,23 +1167,30 @@ export async function POST(request: Request) {
     // /start
     if (command === '/start') {
       const welcome = [
-        '<b>Halo! Selamat datang di Kantongin (@UncGoberBot)</b> 👋',
+        '<b>Halo! Selamat datang di Kantongin (@UncGoberBot) v1.2</b> 👋',
         '',
         'Kelola keuangan langsung pakai bahasa sehari-hari. AI akan menyiapkan draf &amp; meminta konfirmasi sebelum mengubah database.',
         '',
         '<b>Contoh pesan natural:</b>',
-        '• <code>mie ayam 25k spay</code> (catat pengeluaran)',
-        '• <code>transfer 1jt bca ke blu</code> (transfer antar dompet)',
-        '• <code>ubah budget makan jadi 2jt</code> (update budget)',
+        '• <code>mie ayam 25k shopeepay</code> (catat pengeluaran)',
+        '• <code>bayar tagihan spaylater 1,2jt pakai bca</code> (bayar utang = transfer)',
+        '• <code>ambil dari bca</code> / <code>ganti nominal 30rb</code> (revisi draf &lt; 15 mnt)',
+        '• <code>cicilan hp 6jt cc 6x jatuh tempo tgl 20</code> (catat cicilan)',
+        '• <code>ubah budget makan jadi 2jt</code>',
         '• <code>tambah kategori skincare 300k keinginan</code>',
-        '• <code>hapus kategori hiburan</code>',
-        '• <code>hapus transaksi terakhir</code> / <code>hapus transaksi mie ayam</code>',
-        '• <code>update saldo bca jadi 5,2jt</code> (koreksi saldo)',
+        '• <code>hapus transaksi terakhir</code>',
+        '• <code>update saldo bca jadi 5,2jt</code>',
+        '',
+        '<b>Input Manual Tanpa AI (darurat):</b>',
+        '• <code>/manual keluar | nominal | dompet | kategori | judul</code>',
+        '• <code>/manual masuk | nominal | dompet | kategori | judul</code>',
+        '• <code>/manual transfer | nominal | asal | tujuan | judul</code>',
         '',
         '<b>Perintah cepat:</b>',
         '• /saldo — Cek saldo dompet &amp; sisa limit CC/PayLater',
         '• /hariini — Cek pengeluaran hari ini &amp; sisa budget harian',
-        '• /budget — Ringkasan budget bulan ini per kategori',
+        '• /budget — Ringkasan budget siklus aktif per kategori',
+        '• /tagihan (alias /cicilan) — Tagihan CC/PayLater &amp; cicilan aktif',
         '• /recent — 5 transaksi terakhir + tombol hapus cepat',
       ].join('\n');
 
@@ -499,60 +1198,32 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // /saldo
-    if (command === '/saldo') {
-      const { data, error } = await supabase
-        .from('wallet_balances')
-        .select('*')
-        .order('name', { ascending: true });
-
-      if (error) {
-        await sendTelegramMessage(chatId, `Gagal mengambil saldo: ${escapeHtml(error.message)}`);
-        return NextResponse.json({ ok: true });
-      }
-
-      const wallets = (data ?? []) as WalletBalance[];
-      const liquid = wallets.filter(
-        (w) => w.type === 'bank' || w.type === 'ewallet' || w.type === 'cash'
-      );
-      const credits = wallets.filter((w) => w.type === 'credit_card' || w.type === 'paylater');
-      const totalLiquid = liquid.reduce((sum, w) => sum + Number(w.current_balance ?? 0), 0);
-
-      const lines: string[] = ['<b>💰 Ringkasan Saldo Kantongin</b>', ''];
-      lines.push('<b>Bank &amp; E-Wallet</b>');
-      for (const w of liquid) {
-        lines.push(`• ${escapeHtml(w.name)}: <b>${formatIDR(Number(w.current_balance ?? 0))}</b>`);
-      }
-      lines.push(`Total Dana Cair: <b>${formatIDR(totalLiquid)}</b>`);
-
-      if (credits.length > 0) {
-        lines.push('', '<b>Kartu Kredit &amp; PayLater</b>');
-        for (const w of credits) {
-          const { used, remaining, limit } = getCreditUsage(w);
-          lines.push(
-            `• ${escapeHtml(w.name)}: terpakai ${formatIDR(used)} • sisa limit <b>${formatIDR(remaining)}</b> (dari ${formatIDR(limit)})`
-          );
-        }
-      }
-
-      await sendTelegramMessage(chatId, lines.join('\n'));
+    // /manual — deterministic override, bypasses Gemini completely
+    if (command === '/manual') {
+      await handleManualCommand(supabase, chatId, text);
       return NextResponse.json({ ok: true });
     }
 
-    // /hariini
+    // /saldo
+    if (command === '/saldo') {
+      await sendSaldoSummary(supabase, chatId);
+      return NextResponse.json({ ok: true });
+    }
+
+    // /hariini — uses active budget cycle
     if (command === '/hariini') {
       const today = getJakartaDateString();
-      const monthYear = getJakartaMonthYear();
-      const remainingDays = getRemainingDaysInMonth(today);
 
-      const [cashflowRes, progressRes] = await Promise.all([
+      const [cashflowRes, cycleData] = await Promise.all([
         supabase.from('daily_cashflow').select('*').eq('transaction_date', today).maybeSingle(),
-        supabase.from('monthly_budget_progress').select('*').eq('month_year', monthYear),
+        fetchActiveCycleBudgetData(supabase),
       ]);
 
-      if (cashflowRes.error || progressRes.error) {
-        const msg = cashflowRes.error?.message || progressRes.error?.message || 'Unknown error';
-        await sendTelegramMessage(chatId, `Gagal mengambil ringkasan hari ini: ${escapeHtml(msg)}`);
+      if (cashflowRes.error) {
+        await sendTelegramMessage(
+          chatId,
+          `Gagal mengambil ringkasan hari ini: ${escapeHtml(cashflowRes.error.message)}`
+        );
         return NextResponse.json({ ok: true });
       }
 
@@ -560,71 +1231,35 @@ export async function POST(request: Request) {
       const todayExpense = Number(todayRow?.total_expense ?? 0);
       const todayIncome = Number(todayRow?.total_income ?? 0);
 
-      const buckets = buildBucketSummaries((progressRes.data ?? []) as MonthlyBudgetProgress[]);
+      const { cycle, progressRows } = cycleData;
+      const buckets = buildBucketSummaries(progressRows);
       const expBuckets = buckets.filter((b) => b.bucket === 'kebutuhan' || b.bucket === 'keinginan');
       const totalLimit = expBuckets.reduce((s, b) => s + b.budget_limit, 0);
       const totalSpent = expBuckets.reduce((s, b) => s + b.spent_amount, 0);
-      const remainingDaily = (totalLimit - totalSpent) / remainingDays;
+      const remainingDaily = (totalLimit - totalSpent) / Math.max(1, cycle.remainingDays);
 
       const reply = [
         `<b>📊 Ringkasan Hari Ini (${today})</b>`,
+        `<i>Siklus aktif (tgl ${cycle.startDay}): ${escapeHtml(cycle.cycleLabel)}</i>`,
         '',
         `• Pengeluaran Hari Ini: <b>${formatIDR(todayExpense)}</b>`,
         `• Pemasukan Hari Ini: <b>${formatIDR(todayIncome)}</b>`,
         `• Sisa Budget Harian: <b>${formatIDR(remainingDaily)}</b>`,
-        `<i>Dihitung dari sisa budget Kebutuhan + Keinginan dibagi ${remainingDays} hari tersisa bulan ini.</i>`,
+        `<i>Dihitung dari sisa budget Kebutuhan + Keinginan (${formatIDR(totalLimit - totalSpent)}) dibagi ${cycle.remainingDays} hari tersisa di siklus aktif.</i>`,
       ].join('\n');
 
       await sendTelegramMessage(chatId, reply);
       return NextResponse.json({ ok: true });
     }
 
-    // /budget
+    // /budget — uses active budget cycle
     if (command === '/budget') {
-      const monthYear = getJakartaMonthYear();
-      const [progressRes, categoriesRes] = await Promise.all([
-        supabase.from('monthly_budget_progress').select('*').eq('month_year', monthYear),
-        supabase.from('categories').select('*').order('name', { ascending: true }),
-      ]);
+      const { cycle, progressRows } = await fetchActiveCycleBudgetData(supabase);
 
-      if (progressRes.error || categoriesRes.error) {
-        const msg = progressRes.error?.message || categoriesRes.error?.message || 'Unknown error';
-        await sendTelegramMessage(chatId, `Gagal mengambil data budget: ${escapeHtml(msg)}`);
-        return NextResponse.json({ ok: true });
-      }
-
-      const rawProgress = (progressRes.data ?? []) as MonthlyBudgetProgress[];
-      const categories = (categoriesRes.data ?? []) as Category[];
-      const byCategory = new Map(rawProgress.map((r) => [r.category_id, r]));
-
-      const merged: MonthlyBudgetProgress[] = categories
-        .filter((c) => c.bucket !== 'pemasukan')
-        .map((c) => {
-          const existing = byCategory.get(c.id);
-          if (existing) {
-            return {
-              ...existing,
-              budget_limit: Number(existing.budget_limit ?? 0),
-              spent_amount: Number(existing.spent_amount ?? 0),
-              remaining_amount: Number(existing.remaining_amount ?? 0),
-              usage_pct: Number(existing.usage_pct ?? 0),
-            };
-          }
-          const limit = Number(c.default_budget ?? 0);
-          return {
-            category_id: c.id,
-            category_name: c.name,
-            bucket: c.bucket,
-            icon: c.icon,
-            month_year: monthYear,
-            budget_limit: limit,
-            spent_amount: 0,
-            remaining_amount: limit,
-            usage_pct: 0,
-          };
-        });
-
-      const lines: string[] = [`<b>📋 Ringkasan Budget (${monthYear})</b>`];
+      const lines: string[] = [
+        `<b>📋 Ringkasan Budget (${escapeHtml(cycle.cycleLabel)})</b>`,
+        `<i>Siklus tgl ${cycle.startDay} • ${cycle.remainingDays} hari tersisa</i>`,
+      ];
       const groups: Array<{ key: Exclude<BucketType, 'pemasukan'>; title: string }> = [
         { key: 'kebutuhan', title: 'Kebutuhan' },
         { key: 'keinginan', title: 'Keinginan' },
@@ -635,7 +1270,7 @@ export async function POST(request: Request) {
       let grandSpent = 0;
 
       for (const g of groups) {
-        const rows = merged.filter((r) => r.bucket === g.key);
+        const rows = progressRows.filter((r) => r.bucket === g.key);
         if (rows.length === 0) continue;
         lines.push('', `<b>${g.title}</b>`);
         for (const r of rows) {
@@ -653,6 +1288,74 @@ export async function POST(request: Request) {
         `<b>Total:</b> ${formatIDR(grandSpent)} / ${formatIDR(grandLimit)}`,
         `<i>Sisa keseluruhan: ${formatIDR(grandLimit - grandSpent)}</i>`
       );
+
+      await sendTelegramMessage(chatId, lines.join('\n'));
+      return NextResponse.json({ ok: true });
+    }
+
+    // /tagihan (alias /cicilan)
+    if (command === '/tagihan' || command === '/cicilan') {
+      const today = getJakartaDateString();
+      const [walletsRes, installmentsRes] = await Promise.all([
+        supabase.from('wallet_balances').select('*').order('name', { ascending: true }),
+        supabase
+          .from('installments')
+          .select('*')
+          .eq('status', 'active')
+          .order('due_day', { ascending: true }),
+      ]);
+
+      if (walletsRes.error || installmentsRes.error) {
+        const msg = walletsRes.error?.message || installmentsRes.error?.message || 'Unknown error';
+        await sendTelegramMessage(chatId, `Gagal memuat tagihan & cicilan: ${escapeHtml(msg)}`);
+        return NextResponse.json({ ok: true });
+      }
+
+      const wallets = (walletsRes.data ?? []) as WalletBalance[];
+      const walletMap = new Map(wallets.map((w) => [w.id, w.name]));
+      const creditWallets = wallets.filter(
+        (w) => w.type === 'credit_card' || w.type === 'paylater'
+      );
+      const activeInstallments = (installmentsRes.data ?? []) as Installment[];
+
+      const lines: string[] = ['<b>📆 Tagihan &amp; Cicilan Aktif</b>', ''];
+
+      lines.push('<b>Kartu Kredit &amp; PayLater</b>');
+      if (creditWallets.length === 0) {
+        lines.push('• Belum ada dompet CC/PayLater.');
+      } else {
+        for (const w of creditWallets) {
+          const { used } = getCreditUsage(w);
+          const hasUnpaid = Number(w.current_balance ?? 0) < 0;
+          const dueText = w.due_date
+            ? ` • JT tgl ${w.due_date} (${formatDueHint(w.due_date, today)})`
+            : '';
+          if (hasUnpaid) {
+            lines.push(`• <b>${escapeHtml(w.name)}</b>: ${formatIDR(used)}${dueText}`);
+          } else {
+            lines.push(`• ${escapeHtml(w.name)}: Lunas / Rp0${dueText}`);
+          }
+        }
+      }
+
+      lines.push('', '<b>Cicilan Aktif</b>');
+      if (activeInstallments.length === 0) {
+        lines.push('• Tidak ada cicilan aktif saat ini.');
+      } else {
+        let totalMonthly = 0;
+        for (const inst of activeInstallments) {
+          const wName = walletMap.get(inst.wallet_id) ?? 'Dompet';
+          const monthly = Number(inst.monthly_amount ?? 0);
+          totalMonthly += monthly;
+          const remMonths = Math.max(0, inst.total_months - inst.paid_months);
+          const remAmount = Math.max(0, Math.round(Number(inst.total_amount) - inst.paid_months * monthly));
+          lines.push(
+            `• <b>${escapeHtml(inst.name)}</b> (${escapeHtml(wName)})`,
+            `  ${formatIDR(monthly)}/bln • Cicilan ${inst.paid_months}/${inst.total_months} • Sisa ${formatIDR(remAmount)} (${remMonths}x) • JT tgl ${inst.due_day} (${formatDueHint(inst.due_day, today)})`
+          );
+        }
+        lines.push('', `<b>Total Cicilan/Bulan:</b> ${formatIDR(totalMonthly)}`);
+      }
 
       await sendTelegramMessage(chatId, lines.join('\n'));
       return NextResponse.json({ ok: true });
@@ -691,7 +1394,7 @@ export async function POST(request: Request) {
       );
 
       const lines: string[] = ['<b>🧾 5 Transaksi Terakhir</b>', ''];
-      const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+      const keyboard: TelegramInlineButton[][] = [];
 
       txs.forEach((tx, idx) => {
         const num = idx + 1;
@@ -720,8 +1423,9 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Natural language multi-intent routing via Gemini 2.5 Flash
-    const [walletsRes, categoriesRes, recentTxRes] = await Promise.all([
+    // Natural language multi-intent routing via Gemini
+    const fifteenMinAgoIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const [walletsRes, categoriesRes, recentTxRes, pendingDraftRes] = await Promise.all([
       supabase.from('wallets').select('*').order('name', { ascending: true }),
       supabase.from('categories').select('*').order('name', { ascending: true }),
       supabase
@@ -731,6 +1435,14 @@ export async function POST(request: Request) {
         .order('transaction_date', { ascending: false })
         .order('id', { ascending: false })
         .limit(15),
+      supabase
+        .from('transactions')
+        .select('*')
+        .eq('status', 'pending')
+        .gte('created_at', fifteenMinAgoIso)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
     ]);
 
     if (walletsRes.error || categoriesRes.error || recentTxRes.error) {
@@ -741,6 +1453,7 @@ export async function POST(request: Request) {
     const wallets = (walletsRes.data ?? []) as Wallet[];
     const categories = (categoriesRes.data ?? []) as Category[];
     const walletMap = new Map(wallets.map((w) => [w.id, w.name]));
+    const categoryMap = new Map(categories.map((c) => [c.id, c.name]));
 
     const recentContext: RecentTransactionContext[] = (
       (recentTxRes.data ?? []) as Transaction[]
@@ -754,16 +1467,49 @@ export async function POST(request: Request) {
       status: tx.status,
     }));
 
+    let activePendingDraft: ActivePendingDraftContext | null = null;
+    if (!pendingDraftRes.error && pendingDraftRes.data) {
+      const pd = pendingDraftRes.data as Transaction;
+      activePendingDraft = {
+        id: pd.id,
+        title: pd.title,
+        amount: Number(pd.amount),
+        type: pd.type,
+        wallet_id: pd.wallet_id,
+        wallet_name: walletMap.get(pd.wallet_id) ?? 'Dompet',
+        destination_wallet_id: pd.destination_wallet_id,
+        destination_wallet_name: pd.destination_wallet_id
+          ? (walletMap.get(pd.destination_wallet_id) ?? null)
+          : null,
+        category_id: pd.category_id,
+        category_name: pd.category_id ? (categoryMap.get(pd.category_id) ?? null) : null,
+        transaction_date: pd.transaction_date,
+        ai_note: pd.ai_note,
+      };
+    }
+
     const routed = await routeTelegramMessageWithGemini(
       text,
       wallets,
       categories,
-      recentContext
+      recentContext,
+      activePendingDraft
     );
 
     // Intent 1: log_transaction
     if (routed.intent === 'log_transaction') {
       const parsed = routed.transaction;
+
+      if (routed.ambiguity && routed.ambiguity.is_ambiguous) {
+        await sendAmbiguityPrompt({
+          supabase,
+          chatId,
+          ambiguity: routed.ambiguity,
+          draft: parsed,
+          rawInput: text,
+        });
+        return NextResponse.json({ ok: true });
+      }
 
       if (parsed.type === 'transfer' && !parsed.destination_wallet_id) {
         await sendTelegramMessage(
@@ -799,36 +1545,95 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      const typeLabel =
-        parsed.type === 'income'
-          ? '💚 Pemasukan'
-          : parsed.type === 'transfer'
-            ? '🔄 Transfer'
-            : '💸 Pengeluaran';
+      const cardHtml = formatTransactionDraftCard(parsed);
+      await sendTelegramMessage(chatId, cardHtml, {
+        reply_markup: buildPendingTransactionKeyboard(String(inserted.id)),
+      });
+      return NextResponse.json({ ok: true });
+    }
 
-      const walletLine =
-        parsed.type === 'transfer' && parsed.destination_wallet_name
-          ? `${escapeHtml(parsed.wallet_name)} → ${escapeHtml(parsed.destination_wallet_name)}`
-          : escapeHtml(parsed.wallet_name);
+    // Intent 2: revise_pending
+    if (routed.intent === 'revise_pending') {
+      const revised = routed.transaction;
+      if (routed.ambiguity && routed.ambiguity.is_ambiguous) {
+        await sendAmbiguityPrompt({
+          supabase,
+          chatId,
+          ambiguity: routed.ambiguity,
+          draft: revised,
+          rawInput: text,
+          reviseTransactionId: routed.transaction_id,
+        });
+        return NextResponse.json({ ok: true });
+      }
 
-      const cardLines = [
-        '<b>🧾 Draf Transaksi Terdeteksi</b>',
+      const { error: updErr } = await supabase
+        .from('transactions')
+        .update({
+          title: revised.title,
+          amount: revised.amount,
+          type: revised.type,
+          wallet_id: revised.wallet_id,
+          destination_wallet_id: revised.destination_wallet_id,
+          category_id: revised.category_id,
+          transaction_date: revised.transaction_date,
+          ai_note: revised.ai_note,
+        })
+        .eq('id', routed.transaction_id);
+
+      if (updErr) {
+        await sendTelegramMessage(
+          chatId,
+          `Gagal merevisi draf transaksi: ${escapeHtml(updErr.message)}`
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const cardHtml = formatTransactionDraftCard(revised, '✏️ Draf Transaksi Diperbarui');
+      await sendTelegramMessage(chatId, cardHtml, {
+        reply_markup: buildPendingTransactionKeyboard(routed.transaction_id),
+      });
+      return NextResponse.json({ ok: true });
+    }
+
+    // Intent 3: create_installment
+    if (routed.intent === 'create_installment') {
+      const inst = routed.installment;
+      const pending = await createPendingAction(supabase, 'create_installment', {
+        name: inst.name,
+        wallet_id: inst.wallet_id,
+        wallet_name: inst.wallet_name,
+        total_amount: inst.total_amount,
+        monthly_amount: inst.monthly_amount,
+        total_months: inst.total_months,
+        paid_months: inst.paid_months,
+        due_day: inst.due_day,
+        notes: inst.notes,
+      });
+
+      if ('error' in pending) {
+        await sendTelegramMessage(chatId, `Gagal menyiapkan konfirmasi: ${escapeHtml(pending.error)}`);
+        return NextResponse.json({ ok: true });
+      }
+
+      const lines = [
+        '<b>📆 Konfirmasi Tambah Cicilan</b>',
         '',
-        `<b>Judul:</b> ${escapeHtml(parsed.title)}`,
-        `<b>Nominal:</b> ${formatIDR(parsed.amount)}`,
-        `<b>Tipe:</b> ${typeLabel}`,
-        `<b>Dompet:</b> ${walletLine}`,
-        ...(parsed.category_name ? [`<b>Kategori:</b> ${escapeHtml(parsed.category_name)}`] : []),
-        `<b>Tanggal:</b> ${parsed.transaction_date}`,
-        ...(parsed.ai_note ? [`\n<i>🤖 ${escapeHtml(parsed.ai_note)}</i>`] : []),
+        `<b>Nama:</b> ${escapeHtml(inst.name)}`,
+        `<b>Dompet/Kartu:</b> ${escapeHtml(inst.wallet_name)}`,
+        `<b>Total:</b> ${formatIDR(inst.total_amount)}`,
+        `<b>Per Bulan:</b> ${formatIDR(inst.monthly_amount)}`,
+        `<b>Tenor:</b> ${inst.paid_months}/${inst.total_months} bulan`,
+        `<b>Jatuh Tempo:</b> tgl ${inst.due_day} setiap bulan`,
+        ...(inst.notes ? [`<b>Catatan:</b> ${escapeHtml(inst.notes)}`] : []),
       ];
 
-      await sendTelegramMessage(chatId, cardLines.join('\n'), {
+      await sendTelegramMessage(chatId, lines.join('\n'), {
         reply_markup: {
           inline_keyboard: [
             [
-              { text: '✅ Setujui', callback_data: `approve:${inserted.id}` },
-              { text: '❌ Buang', callback_data: `discard:${inserted.id}` },
+              { text: '✅ Konfirmasi', callback_data: `act_ok:${pending.id}` },
+              { text: '❌ Batal', callback_data: `act_no:${pending.id}` },
             ],
           ],
         },
@@ -836,7 +1641,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Intent 2: update_budget
+    // Intent 4: update_budget
     if (routed.intent === 'update_budget') {
       const budgetCategories = categories.filter((c) => c.bucket !== 'pemasukan');
       const matchedCat = matchCategoryExactOrPartial(routed.category_name, budgetCategories);
@@ -850,15 +1655,16 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      const monthYear = getJakartaMonthYear();
-      const { data: progRow } = await supabase
-        .from('monthly_budget_progress')
-        .select('budget_limit')
+      const startDay = await getBudgetCycleStartDay(supabase);
+      const monthYear = getActiveBudgetCycle(startDay).monthYearKey;
+      const { data: budgetRow } = await supabase
+        .from('monthly_budgets')
+        .select('limit_amount')
         .eq('category_id', matchedCat.id)
         .eq('month_year', monthYear)
         .maybeSingle();
 
-      const currentLimit = Number(progRow?.budget_limit ?? matchedCat.default_budget ?? 0);
+      const currentLimit = Number(budgetRow?.limit_amount ?? matchedCat.default_budget ?? 0);
       const pending = await createPendingAction(supabase, 'update_budget', {
         category_id: matchedCat.id,
         category_name: matchedCat.name,
@@ -875,7 +1681,7 @@ export async function POST(request: Request) {
         '<b>✏️ Konfirmasi Ubah Budget</b>',
         '',
         `<b>Kategori:</b> ${escapeHtml(matchedCat.name)} (${getBucketLabel(matchedCat.bucket)})`,
-        `<b>Bulan:</b> ${monthYear}`,
+        `<b>Periode:</b> ${monthYear}`,
         `<b>Budget Saat Ini:</b> ${formatIDR(currentLimit)}`,
         `<b>Budget Baru:</b> ${formatIDR(routed.limit_amount)}`,
       ];
@@ -893,7 +1699,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Intent 3: create_category
+    // Intent 5: create_category
     if (routed.intent === 'create_category') {
       const exists = categories.some(
         (c) => c.name.toLowerCase() === routed.name.toLowerCase()
@@ -940,7 +1746,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Intent 4: delete_category
+    // Intent 6: delete_category
     if (routed.intent === 'delete_category') {
       const matchedCat = matchCategoryExactOrPartial(routed.category_name, categories);
       if (!matchedCat) {
@@ -985,7 +1791,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Intent 5: delete_transaction
+    // Intent 7: delete_transaction
     if (routed.intent === 'delete_transaction') {
       const matchedTx = findMatchingTransaction(
         recentContext,
@@ -1038,7 +1844,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    // Intent 6: reconcile_wallet
+    // Intent 8: reconcile_wallet
     if (routed.intent === 'reconcile_wallet') {
       const matchedWallet = matchWalletByName(routed.wallet_name, wallets);
       if (!matchedWallet) {
@@ -1120,7 +1926,7 @@ export async function POST(request: Request) {
       err instanceof Error ? err.message : 'Gagal memproses pesan dengan AI.';
     await sendTelegramMessage(
       chatId,
-      `⚠️ Maaf, belum bisa memproses pesan ini: ${escapeHtml(messageText)}\nKetik /start untuk melihat contoh perintah.`
+      `⚠️ Maaf, belum bisa memproses pesan ini: ${escapeHtml(messageText)}\nKalau AI sedang gangguan, kamu bisa pakai:\n<code>/manual keluar | nominal | dompet | kategori | judul</code>`
     );
     return NextResponse.json({ ok: true });
   }

@@ -1,15 +1,17 @@
 import 'server-only';
 import { GoogleGenAI, Type } from '@google/genai';
 import type { BucketType, Category, TransactionType, Wallet } from '@/types/finance';
-import { getJakartaDateString } from './format';
+import { getJakartaDateString, isLiquidWalletType } from './format';
 
 export type TelegramIntent =
   | 'log_transaction'
+  | 'revise_pending'
   | 'update_budget'
   | 'create_category'
   | 'delete_category'
   | 'delete_transaction'
-  | 'reconcile_wallet';
+  | 'reconcile_wallet'
+  | 'create_installment';
 
 export interface RecentTransactionContext {
   id: string;
@@ -19,6 +21,28 @@ export interface RecentTransactionContext {
   wallet_name: string;
   transaction_date: string;
   status: string;
+}
+
+export interface ActivePendingDraftContext {
+  id: string;
+  title: string;
+  amount: number;
+  type: TransactionType;
+  wallet_id: string;
+  wallet_name: string;
+  destination_wallet_id: string | null;
+  destination_wallet_name: string | null;
+  category_id: string | null;
+  category_name: string | null;
+  transaction_date: string;
+  ai_note: string | null;
+}
+
+export interface AmbiguityPrompt {
+  is_ambiguous: boolean;
+  field: 'wallet' | 'destination_wallet';
+  question: string;
+  options: string[];
 }
 
 export interface ParsedTransactionDraft {
@@ -38,10 +62,29 @@ export interface MatchedTransactionDraft extends ParsedTransactionDraft {
   category_id: string | null;
 }
 
+export interface InstallmentDraft {
+  name: string;
+  wallet_id: string;
+  wallet_name: string;
+  total_amount: number;
+  monthly_amount: number;
+  total_months: number;
+  paid_months: number;
+  due_day: number;
+  notes: string | null;
+}
+
 export type RoutedTelegramIntent =
   | {
       intent: 'log_transaction';
       transaction: MatchedTransactionDraft;
+      ambiguity: AmbiguityPrompt | null;
+    }
+  | {
+      intent: 'revise_pending';
+      transaction_id: string;
+      transaction: MatchedTransactionDraft;
+      ambiguity: AmbiguityPrompt | null;
     }
   | {
       intent: 'update_budget';
@@ -69,6 +112,10 @@ export type RoutedTelegramIntent =
       intent: 'reconcile_wallet';
       wallet_name: string;
       target_balance: number;
+    }
+  | {
+      intent: 'create_installment';
+      installment: InstallmentDraft;
     };
 
 const SUPPORTED_CATEGORY_ICONS = [
@@ -98,25 +145,108 @@ const SUPPORTED_CATEGORY_ICONS = [
   'tag',
 ];
 
+// Intentionally exclude bare "spay" and "shopee" from ShopeePay aliases so they trigger ambiguity confirmation
 const WALLET_ALIASES: Array<{ keywords: string[]; targetName: string }> = [
   { keywords: ['spaylater', 'spay later', 'paylater', 'pay later', 'spl'], targetName: 'SPayLater' },
-  { keywords: ['shopeepay', 'shopee pay', 'spay', 'shopee'], targetName: 'ShopeePay' },
+  { keywords: ['shopeepay', 'shopee pay'], targetName: 'ShopeePay' },
   { keywords: ['kartu kredit', 'kredit card', 'credit card', 'kredit', 'cc'], targetName: 'Kartu Kredit' },
   { keywords: ['gopay', 'go-pay', 'gojek', 'gofood', 'goride', 'gocar'], targetName: 'GoPay' },
   { keywords: ['bca', 'mybca', 'm-bca', 'mbca', 'klikbca'], targetName: 'BCA' },
   { keywords: ['blu', 'blubca', 'blu by bca'], targetName: 'Blu' },
 ];
 
-export function matchWalletByName(rawName: string | null | undefined, wallets: Wallet[]): Wallet | null {
+const LIQUID_WALLET_KEYWORDS = [
+  'bca',
+  'mybca',
+  'm-bca',
+  'mbca',
+  'klikbca',
+  'blu',
+  'blubca',
+  'gopay',
+  'go-pay',
+  'shopeepay',
+  'shopee pay',
+  'ovo',
+  'dana',
+  'linkaja',
+  'mandiri',
+  'bni',
+  'bri',
+  'cimb',
+  'jago',
+  'seabank',
+  'tunai',
+  'cash',
+  'dompet',
+];
+
+/**
+ * Detect ambiguous bare "spay" or "shopee" without clarifying ShopeePay vs SPayLater.
+ */
+export function isAmbiguousShopeeText(input: string | null | undefined): boolean {
+  if (!input) return false;
+  const lower = input.toLowerCase();
+  const hasExplicitLater = /\b(spaylater|spay\s+later|paylater|pay\s+later|spl)\b/.test(lower);
+  const hasExplicitPay = /\b(shopeepay|shopee\s+pay)\b/.test(lower);
+  if (hasExplicitLater || hasExplicitPay) return false;
+  return /\b(spay|shopee)\b/.test(lower);
+}
+
+function mentionsDebtRepayment(text: string): boolean {
+  return /\b(bayar|lunasi|pelunasan|cicil|tagihan|setor)\b/i.test(text);
+}
+
+function mentionsCreditWallet(text: string): boolean {
+  return /\b(spaylater|spay\s+later|paylater|pay\s+later|spl|kartu\s+kredit|credit\s+card|cc|kredit)\b/i.test(
+    text
+  );
+}
+
+function mentionsAnyLiquidWallet(text: string, wallets: Wallet[]): boolean {
+  const lower = text.toLowerCase();
+  for (const w of wallets) {
+    if (!isLiquidWalletType(w.type)) continue;
+    const nameLower = w.name.toLowerCase();
+    // Skip checking bare "shopeepay" via substring if text only says ambiguous "spay"/"shopee"
+    if (nameLower === 'shopeepay' && isAmbiguousShopeeText(lower)) continue;
+    if (lower.includes(nameLower)) return true;
+  }
+  return LIQUID_WALLET_KEYWORDS.some((kw) => {
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(lower);
+  });
+}
+
+function findShopeeAmbiguityOptions(wallets: Wallet[]): string[] | null {
+  const shopeePay = wallets.find((w) => w.name.toLowerCase().includes('shopeepay'));
+  const spayLater = wallets.find(
+    (w) => w.name.toLowerCase().includes('spaylater') || w.type === 'paylater'
+  );
+  if (shopeePay && spayLater) {
+    return [shopeePay.name, spayLater.name];
+  }
+  return null;
+}
+
+export function matchWalletByName(
+  rawName: string | null | undefined,
+  wallets: Wallet[]
+): Wallet | null {
   if (!rawName) return null;
   const normalized = rawName.trim().toLowerCase();
   if (!normalized) return null;
+
+  // Never silently guess bare "spay" or "shopee"
+  if (isAmbiguousShopeeText(normalized)) {
+    return null;
+  }
 
   // 1. Exact case-insensitive match
   const exact = wallets.find((w) => w.name.toLowerCase() === normalized);
   if (exact) return exact;
 
-  // 2. Alias lookup (ordered so longer tokens like spaylater beat spay)
+  // 2. Alias lookup (ordered so longer tokens like spaylater beat shopeepay)
   for (const rule of WALLET_ALIASES) {
     if (rule.keywords.some((kw) => normalized.includes(kw))) {
       const target = wallets.find((w) => w.name.toLowerCase() === rule.targetName.toLowerCase());
@@ -135,8 +265,8 @@ export function matchWalletByName(rawName: string | null | undefined, wallets: W
 }
 
 /**
- * Strict category matcher (NO fallback to categories[0]) for destructive or
- * budget-mutating operations such as update_budget and delete_category.
+ * Strict category matcher (NO fallback to categories[0]) for destructive,
+ * budget-mutating, or deterministic /manual operations.
  */
 export function matchCategoryExactOrPartial(
   rawName: string | null | undefined,
@@ -156,7 +286,6 @@ export function matchCategoryExactOrPartial(
   );
   if (partial) return partial;
 
-  // Word-token overlap fallback (e.g. "makan" -> "Makan & Minum")
   const tokens = normalized.split(/\s+/).filter((t) => t.length >= 3);
   if (tokens.length > 0) {
     const tokenMatch = categories.find((c) => {
@@ -186,6 +315,13 @@ export function matchCategoryByName(
   return categories.find((c) => c.bucket !== 'pemasukan') ?? null;
 }
 
+interface RawAmbiguity {
+  is_ambiguous?: boolean | null;
+  field?: string | null;
+  question?: string | null;
+  options?: string[] | null;
+}
+
 interface RawRouterResponse {
   intent?: string | null;
   title?: string | null;
@@ -203,13 +339,186 @@ interface RawRouterResponse {
   matched_transaction_id?: string | null;
   transaction_query?: string | null;
   delete_latest?: boolean | null;
+  ambiguity?: RawAmbiguity | null;
+  total_amount?: number | null;
+  monthly_amount?: number | null;
+  total_months?: number | null;
+  paid_months?: number | null;
+  due_day?: number | null;
+  notes?: string | null;
+}
+
+function normalizeAmbiguity(
+  raw: RawAmbiguity | null | undefined,
+  wallets: Wallet[]
+): AmbiguityPrompt | null {
+  if (!raw || !raw.is_ambiguous) return null;
+  const field: 'wallet' | 'destination_wallet' =
+    raw.field === 'destination_wallet' ? 'destination_wallet' : 'wallet';
+
+  const rawOptions = Array.isArray(raw.options)
+    ? raw.options.map((o) => String(o).trim()).filter(Boolean)
+    : [];
+
+  // Map option strings to actual wallet names when possible
+  const mapped: string[] = [];
+  for (const opt of rawOptions) {
+    const matched = wallets.find((w) => w.name.toLowerCase() === opt.toLowerCase());
+    const label = matched ? matched.name : opt;
+    if (!mapped.includes(label)) mapped.push(label);
+  }
+
+  const options =
+    mapped.length >= 2
+      ? mapped.slice(0, 6)
+      : wallets.map((w) => w.name).slice(0, 6);
+
+  if (options.length < 2) return null;
+
+  const question =
+    raw.question && raw.question.trim()
+      ? raw.question.trim()
+      : field === 'destination_wallet'
+        ? 'Dompet tujuan yang mana yang kamu maksud?'
+        : 'Dompet sumber yang mana yang kamu maksud?';
+
+  return {
+    is_ambiguous: true,
+    field,
+    question,
+    options,
+  };
+}
+
+function applyDebtRepaymentAndAmbiguityGuards(params: {
+  text: string;
+  draft: MatchedTransactionDraft;
+  wallets: Wallet[];
+  rawAmbiguity: RawAmbiguity | null | undefined;
+  isRevision: boolean;
+  rawWalletName?: string | null;
+  rawDestWalletName?: string | null;
+}): { draft: MatchedTransactionDraft; ambiguity: AmbiguityPrompt | null } {
+  const { text, draft, wallets, rawAmbiguity, isRevision, rawWalletName, rawDestWalletName } =
+    params;
+
+  const next = { ...draft };
+  const notes: string[] = next.ai_note ? [next.ai_note] : [];
+
+  // 1. Debt / Bill Repayment rule: always transfer from bank/liquid -> CC/PayLater
+  const creditWalletFromDest = next.destination_wallet_id
+    ? wallets.find((w) => w.id === next.destination_wallet_id)
+    : null;
+  const creditWalletFromSource = wallets.find((w) => w.id === next.wallet_id);
+
+  if (mentionsDebtRepayment(text) && mentionsCreditWallet(text)) {
+    const targetCredit =
+      creditWalletFromDest &&
+      (creditWalletFromDest.type === 'credit_card' || creditWalletFromDest.type === 'paylater')
+        ? creditWalletFromDest
+        : creditWalletFromSource &&
+            (creditWalletFromSource.type === 'credit_card' ||
+              creditWalletFromSource.type === 'paylater')
+          ? creditWalletFromSource
+          : wallets.find(
+              (w) =>
+                (w.type === 'credit_card' || w.type === 'paylater') &&
+                text.toLowerCase().includes(w.name.toLowerCase())
+            ) ?? null;
+
+    if (targetCredit) {
+      next.type = 'transfer';
+      next.destination_wallet_id = targetCredit.id;
+      next.destination_wallet_name = targetCredit.name;
+      next.category_id = null;
+      next.category_name = null;
+
+      if (next.wallet_id === targetCredit.id) {
+        const defaultBank =
+          wallets.find((w) => w.name.toLowerCase() === 'bca') ??
+          wallets.find((w) => isLiquidWalletType(w.type));
+        if (defaultBank) {
+          next.wallet_id = defaultBank.id;
+          next.wallet_name = defaultBank.name;
+        }
+      }
+
+      if (!notes.some((n) => n.toLowerCase().includes('pembayaran tagihan'))) {
+        notes.push(`Transfer pembayaran tagihan → ${targetCredit.name}`);
+      }
+    }
+  }
+
+  next.ai_note = notes.length > 0 ? notes.join(' • ') : null;
+
+  // 2. Start from Gemini's explicit ambiguity prompt (if any)
+  let ambiguity = normalizeAmbiguity(rawAmbiguity, wallets);
+
+  // 3. Deterministic safeguard: bare "spay" or "shopee" MUST ask ShopeePay vs SPayLater
+  const shopeeOptions = findShopeeAmbiguityOptions(wallets);
+  if (
+    shopeeOptions &&
+    (isAmbiguousShopeeText(text) ||
+      isAmbiguousShopeeText(rawWalletName) ||
+      isAmbiguousShopeeText(rawDestWalletName))
+  ) {
+    const field: 'wallet' | 'destination_wallet' =
+      next.type === 'transfer' &&
+      (isAmbiguousShopeeText(rawDestWalletName) ||
+        /\b(ke|tagihan|bayar|lunasi)\s+(spay|shopee)\b/i.test(text))
+        ? 'destination_wallet'
+        : 'wallet';
+
+    ambiguity = {
+      is_ambiguous: true,
+      field,
+      question: `Kamu maksud ${shopeeOptions.join(' atau ')}?`,
+      options: shopeeOptions,
+    };
+  }
+
+  // 4. Deterministic safeguard: debt repayment to CC/PayLater without specifying source bank/wallet
+  const isCreditTransfer =
+    next.type === 'transfer' &&
+    Boolean(
+      next.destination_wallet_id &&
+        wallets.some(
+          (w) =>
+            w.id === next.destination_wallet_id &&
+            (w.type === 'credit_card' || w.type === 'paylater')
+        )
+    );
+
+  if (
+    !ambiguity &&
+    !isRevision &&
+    isCreditTransfer &&
+    !mentionsAnyLiquidWallet(text, wallets)
+  ) {
+    const liquidOptions = wallets
+      .filter((w) => isLiquidWalletType(w.type))
+      .map((w) => w.name)
+      .slice(0, 6);
+
+    if (liquidOptions.length >= 2) {
+      ambiguity = {
+        is_ambiguous: true,
+        field: 'wallet',
+        question: `Pembayaran tagihan ${next.destination_wallet_name ?? ''} dibayar dari dompet mana?`,
+        options: liquidOptions,
+      };
+    }
+  }
+
+  return { draft: next, ambiguity };
 }
 
 export async function routeTelegramMessageWithGemini(
   text: string,
   wallets: Wallet[],
   categories: Category[],
-  recentTransactions: RecentTransactionContext[]
+  recentTransactions: RecentTransactionContext[],
+  activePendingDraft?: ActivePendingDraftContext | null
 ): Promise<RoutedTelegramIntent> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -229,6 +538,20 @@ export async function routeTelegramMessageWithGemini(
           .join('\n')
       : '(belum ada transaksi)';
 
+  const pendingDraftText = activePendingDraft
+    ? `ADA DRAF PENDING AKTIF (< 15 menit terakhir):
+- id: "${activePendingDraft.id}"
+- judul: "${activePendingDraft.title}"
+- nominal: ${Math.round(activePendingDraft.amount)}
+- tipe: ${activePendingDraft.type}
+- dompet_sumber: "${activePendingDraft.wallet_name}"
+- dompet_tujuan: ${activePendingDraft.destination_wallet_name ? `"${activePendingDraft.destination_wallet_name}"` : 'null'}
+- kategori: ${activePendingDraft.category_name ? `"${activePendingDraft.category_name}"` : 'null'}
+- tanggal: ${activePendingDraft.transaction_date}
+
+Jika pesan pengguna terlihat seperti KOREKSI/REVISI atas draf pending di atas (misalnya: "ambil dari bca", "bukan, itu ke spaylater", "ganti nominal 30rb", "ubah kategori ke makan", "pakai gopay aja", "tanggalnya kemarin", "judulnya kopi susu"), WAJIB klasifikasikan sebagai intent = "revise_pending" dan isi HANYA field yang diubah (boleh null untuk field yang tidak diubah). Jangan meminta ulang nominal jika user hanya merevisi dompet/kategori/judul.`
+    : '(Tidak ada draf pending aktif saat ini)';
+
   const ai = new GoogleGenAI({ apiKey });
 
   const prompt = `Kamu adalah router AI cerdas berbahasa Indonesia untuk aplikasi keuangan pribadi "Kantongin".
@@ -236,31 +559,47 @@ Tanggal hari ini (Asia/Jakarta): ${today}
 
 Tugasmu: Klasifikasikan pesan Telegram pengguna ke tepat SATU intent dan ekstrak field JSON sesuai skema.
 
+${pendingDraftText}
+
 Daftar Intent:
-1. "log_transaction": mencatat transaksi baru (pengeluaran, pemasukan, atau transfer antar dompet / bayar CC).
-   Contoh: "mie ayam 25k spay", "gojek kantor 18rb", "netflix 186rb cc", "gaji 10jt bca", "transfer 1jt bca ke blu", "bayar cc 500k dari bca".
-2. "update_budget": mengubah batas budget bulanan kategori yang sudah ada.
-   Contoh: "ubah budget makan jadi 2jt", "set budget kopi 300k", "ganti limit hiburan ke 500rb".
+1. "log_transaction": mencatat transaksi baru (pengeluaran, pemasukan, transfer antar dompet, atau bayar tagihan CC/PayLater).
+   Contoh: "mie ayam 25k shopeepay", "gojek kantor 18rb", "netflix 186rb cc", "gaji 10jt bca", "transfer 1jt bca ke blu", "bayar tagihan spaylater 1,2jt pakai bca".
+2. "revise_pending": merevisi draf transaksi pending aktif yang dibuat < 15 menit lalu.
+   Contoh: "ambil dari bca", "bukan, itu ke spaylater", "ganti nominal 30rb", "ubah kategori ke makan".
+3. "update_budget": mengubah batas budget bulanan kategori yang sudah ada.
+   Contoh: "ubah budget makan jadi 2jt", "set budget kopi 300k".
    Isi: category_name, budget_limit.
-3. "create_category": membuat kategori baru.
-   Contoh: "tambah kategori skincare 300k keinginan", "buat kategori olahraga 250rb kebutuhan", "bikin kategori liburan 1jt tabungan".
-   Isi: category_name (nama kategori baru), bucket ("kebutuhan" | "keinginan" | "tabungan", default "keinginan" jika tidak disebut), budget_limit (default 0 jika tidak disebut), icon (pilih satu dari: ${SUPPORTED_CATEGORY_ICONS.join(', ')}).
-4. "delete_category": menghapus kategori yang sudah ada.
-   Contoh: "hapus kategori hiburan", "delete kategori skincare".
+4. "create_category": membuat kategori baru.
+   Contoh: "tambah kategori skincare 300k keinginan", "buat kategori olahraga 250rb kebutuhan".
+   Isi: category_name, bucket ("kebutuhan" | "keinginan" | "tabungan"), budget_limit, icon (pilih satu dari: ${SUPPORTED_CATEGORY_ICONS.join(', ')}).
+5. "delete_category": menghapus kategori yang sudah ada.
    Isi: category_name.
-5. "delete_transaction": menghapus transaksi yang sudah tercatat.
-   Contoh: "hapus transaksi terakhir", "hapus yang barusan", "hapus transaksi mie ayam", "cancel kopi susu".
-   Isi: delete_latest (true jika merujuk transaksi terakhir/barusan), matched_transaction_id (ID persis dari daftar transaksi terbaru jika cocok), transaction_query (kata kunci judul transaksi jika ada).
-6. "reconcile_wallet": menyesuaikan/koreksi saldo dompet ke angka target tertentu.
-   Contoh: "update saldo bca jadi 5,2jt", "koreksi saldo gopay 150rb", "saldo shopeepay sekarang 320k".
+6. "delete_transaction": menghapus transaksi yang sudah tercatat.
+   Isi: delete_latest, matched_transaction_id, transaction_query.
+7. "reconcile_wallet": menyesuaikan/koreksi saldo dompet ke angka target tertentu.
    Isi: wallet_name, target_balance.
+8. "create_installment": mencatat cicilan baru (bukan transaksi harian biasa).
+   Contoh: "cicilan hp 6jt cc 6x jatuh tempo tgl 20", "cicil laptop 12jt bca 12 bulan jt tgl 15", "cicilan motor 500rb/bln 10x spaylater tgl 5".
+   Isi: title (nama barang/cicilan), wallet_name, total_amount (jika disebut total), monthly_amount (jika disebut per bulan), total_months (tenor jumlah bulan), paid_months (default 0 jika tidak disebut), due_day (tanggal jatuh tempo 1-31, default 1 jika tidak disebut), notes (opsional).
+
+ATURAN PEMBAYARAN TAGIHAN / UTANG (WAJIB):
+- Jika pengguna membayar tagihan SPayLater atau Kartu Kredit (misal "bayar tagihan spaylater 1,2jt pakai bca" atau "bayar cc 500k dari bca"):
+  WAJIB set transaction_type = "transfer", wallet_name = bank/dompet sumber (contoh "BCA"), destination_wallet_name = "SPayLater" atau "Kartu Kredit", category_name = null.
+  JANGAN dicatat sebagai "expense" agar tidak double-counting.
+
+ATURAN AMBIGUITAS (SANGAT PENTING — JANGAN MENEBAK):
+- Jika pengguna hanya menyebut "spay" atau "shopee" TANPA jelas menyebut "ShopeePay" atau "SPayLater", JANGAN menebak!
+  Set ambiguity = { is_ambiguous: true, field: "wallet" (atau "destination_wallet" jika transfer ke sana), question: "Kamu maksud ShopeePay atau SPayLater?", options: ["ShopeePay", "SPayLater"] }.
+- Jika pengguna mencatat pembayaran tagihan CC/PayLater TANPA menyebut bank/dompet pembayar (misal "bayar tagihan spaylater 1,2jt"), JANGAN menebak!
+  Set ambiguity = { is_ambiguous: true, field: "wallet", question: "Pembayaran tagihan ini diambil dari dompet mana?", options: [<daftar dompet bank/ewallet yang tersedia>] }.
+- Jika tidak ambigu, set ambiguity = { is_ambiguous: false, field: "wallet", question: "", options: [] }.
 
 Daftar Dompet yang tersedia:
 ${walletNames}
 
-Aturan pemetaan alias dompet:
-- "spay" / "shopee" / "shopeepay" -> "ShopeePay"
-- "spaylater" / "paylater" / "spl" -> "SPayLater"
+Aturan pemetaan alias dompet yang JELAS:
+- "shopeepay" / "shopee pay" -> "ShopeePay"
+- "spaylater" / "spay later" / "paylater" / "pay later" / "spl" -> "SPayLater"
 - "cc" / "kartu kredit" / "kredit" -> "Kartu Kredit"
 - "gojek" / "gofood" / "goride" / "gocar" / "gopay" -> "GoPay"
 - "bca" -> "BCA"
@@ -276,7 +615,6 @@ Aturan konversi angka Indonesia:
 - "25k" / "25rb" / "25ribu" -> 25000
 - "300k" -> 300000
 - "1,5jt" / "1.5jt" / "5,2jt" / "2jt" -> 1500000 / 1500000 / 5200000 / 2000000
-- Untuk "log_transaction": isi title, amount, transaction_type ("expense"|"income"|"transfer"), wallet_name, destination_wallet_name (hanya untuk transfer), category_name (null untuk transfer), transaction_date (YYYY-MM-DD, default "${today}"; jika "kemarin" kurangi 1 hari), ai_note (catatan singkat Bahasa Indonesia jika dompet/kategori ditebak).
 
 Pesan pengguna:
 "${text}"`;
@@ -293,11 +631,13 @@ Pesan pengguna:
             type: Type.STRING,
             enum: [
               'log_transaction',
+              'revise_pending',
               'update_budget',
               'create_category',
               'delete_category',
               'delete_transaction',
               'reconcile_wallet',
+              'create_installment',
             ],
           },
           title: { type: Type.STRING, nullable: true },
@@ -323,6 +663,25 @@ Pesan pengguna:
           matched_transaction_id: { type: Type.STRING, nullable: true },
           transaction_query: { type: Type.STRING, nullable: true },
           delete_latest: { type: Type.BOOLEAN, nullable: true },
+          total_amount: { type: Type.NUMBER, nullable: true },
+          monthly_amount: { type: Type.NUMBER, nullable: true },
+          total_months: { type: Type.NUMBER, nullable: true },
+          paid_months: { type: Type.NUMBER, nullable: true },
+          due_day: { type: Type.NUMBER, nullable: true },
+          notes: { type: Type.STRING, nullable: true },
+          ambiguity: {
+            type: Type.OBJECT,
+            nullable: true,
+            properties: {
+              is_ambiguous: { type: Type.BOOLEAN },
+              field: { type: Type.STRING, enum: ['wallet', 'destination_wallet'] },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+          },
         },
         required: ['intent'],
       },
@@ -336,6 +695,98 @@ Pesan pengguna:
 
   const parsed = JSON.parse(rawText) as RawRouterResponse;
   const intent = parsed.intent as TelegramIntent | undefined;
+
+  if (intent === 'revise_pending' && activePendingDraft) {
+    const nextType: TransactionType =
+      parsed.transaction_type === 'income' ||
+      parsed.transaction_type === 'transfer' ||
+      parsed.transaction_type === 'expense'
+        ? parsed.transaction_type
+        : activePendingDraft.type;
+
+    const rawAmt = Number(parsed.amount);
+    const nextAmount =
+      parsed.amount !== null &&
+      parsed.amount !== undefined &&
+      Number.isFinite(rawAmt) &&
+      rawAmt > 0
+        ? Math.round(rawAmt)
+        : Math.round(activePendingDraft.amount);
+
+    const nextDate =
+      typeof parsed.transaction_date === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(parsed.transaction_date)
+        ? parsed.transaction_date
+        : activePendingDraft.transaction_date;
+
+    const matchedWallet = parsed.wallet_name
+      ? matchWalletByName(parsed.wallet_name, wallets)
+      : null;
+    const nextWalletId = matchedWallet?.id ?? activePendingDraft.wallet_id;
+    const nextWalletName = matchedWallet?.name ?? activePendingDraft.wallet_name;
+
+    const matchedDest = parsed.destination_wallet_name
+      ? matchWalletByName(parsed.destination_wallet_name, wallets)
+      : null;
+    const nextDestId =
+      nextType === 'transfer'
+        ? (matchedDest?.id ?? activePendingDraft.destination_wallet_id)
+        : null;
+    const nextDestName =
+      nextType === 'transfer'
+        ? (matchedDest?.name ?? activePendingDraft.destination_wallet_name)
+        : null;
+
+    let nextCatId = nextType === 'transfer' ? null : activePendingDraft.category_id;
+    let nextCatName = nextType === 'transfer' ? null : activePendingDraft.category_name;
+    if (nextType !== 'transfer' && parsed.category_name) {
+      const cat = matchCategoryExactOrPartial(parsed.category_name, categories);
+      if (cat) {
+        nextCatId = cat.id;
+        nextCatName = cat.name;
+      }
+    }
+
+    const nextTitle =
+      parsed.title && parsed.title.trim()
+        ? parsed.title.trim().slice(0, 120)
+        : activePendingDraft.title;
+
+    const revisionNote = parsed.ai_note?.trim()
+      ? parsed.ai_note.trim()
+      : `Direvisi dari pesan: "${text.slice(0, 60)}"`;
+
+    const mergedDraft: MatchedTransactionDraft = {
+      title: nextTitle,
+      amount: nextAmount,
+      type: nextType,
+      wallet_id: nextWalletId,
+      wallet_name: nextWalletName,
+      destination_wallet_id: nextDestId,
+      destination_wallet_name: nextDestName,
+      category_id: nextCatId,
+      category_name: nextCatName,
+      transaction_date: nextDate,
+      ai_note: revisionNote,
+    };
+
+    const guarded = applyDebtRepaymentAndAmbiguityGuards({
+      text,
+      draft: mergedDraft,
+      wallets,
+      rawAmbiguity: parsed.ambiguity,
+      isRevision: true,
+      rawWalletName: parsed.wallet_name,
+      rawDestWalletName: parsed.destination_wallet_name,
+    });
+
+    return {
+      intent: 'revise_pending',
+      transaction_id: activePendingDraft.id,
+      transaction: guarded.draft,
+      ambiguity: guarded.ambiguity,
+    };
+  }
 
   if (intent === 'update_budget') {
     const categoryName = (parsed.category_name ?? '').trim();
@@ -422,6 +873,62 @@ Pesan pengguna:
     };
   }
 
+  if (intent === 'create_installment') {
+    const fallbackWallet =
+      wallets.find((w) => w.type === 'credit_card' || w.type === 'paylater') ?? wallets[0];
+    if (!fallbackWallet) {
+      throw new Error('Belum ada dompet di database Supabase.');
+    }
+
+    const name = (parsed.title ?? parsed.notes ?? '').trim().slice(0, 100);
+    if (!name) {
+      throw new Error('Nama cicilan belum terbaca.');
+    }
+
+    const totalMonths = Math.round(Number(parsed.total_months ?? 0));
+    if (!Number.isFinite(totalMonths) || totalMonths < 1) {
+      throw new Error('Tenor cicilan (jumlah bulan) belum terbaca.');
+    }
+
+    const rawTotal = Number(parsed.total_amount ?? parsed.amount ?? 0);
+    const rawMonthly = Number(parsed.monthly_amount ?? 0);
+    let totalAmount = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.round(rawTotal) : 0;
+    let monthlyAmount = Number.isFinite(rawMonthly) && rawMonthly > 0 ? Math.round(rawMonthly) : 0;
+
+    if (totalAmount <= 0 && monthlyAmount > 0) {
+      totalAmount = Math.round(monthlyAmount * totalMonths);
+    } else if (monthlyAmount <= 0 && totalAmount > 0) {
+      monthlyAmount = Math.round(totalAmount / totalMonths);
+    }
+
+    if (totalAmount <= 0 || monthlyAmount <= 0) {
+      throw new Error('Nominal cicilan tidak ditemukan atau bernilai 0.');
+    }
+
+    const matchedWallet = matchWalletByName(parsed.wallet_name, wallets) ?? fallbackWallet;
+    const rawDueDay = Math.round(Number(parsed.due_day ?? matchedWallet.due_date ?? 1));
+    const dueDay = Number.isFinite(rawDueDay) ? Math.min(31, Math.max(1, rawDueDay)) : 1;
+    const rawPaid = Math.round(Number(parsed.paid_months ?? 0));
+    const paidMonths = Number.isFinite(rawPaid)
+      ? Math.min(totalMonths, Math.max(0, rawPaid))
+      : 0;
+
+    return {
+      intent: 'create_installment',
+      installment: {
+        name,
+        wallet_id: matchedWallet.id,
+        wallet_name: matchedWallet.name,
+        total_amount: totalAmount,
+        monthly_amount: monthlyAmount,
+        total_months: totalMonths,
+        paid_months: paidMonths,
+        due_day: dueDay,
+        notes: parsed.notes?.trim() || null,
+      },
+    };
+  }
+
   // Default: log_transaction
   const txType: TransactionType =
     parsed.transaction_type === 'income' || parsed.transaction_type === 'transfer'
@@ -454,27 +961,37 @@ Pesan pengguna:
   if (parsed.ai_note && parsed.ai_note.trim()) {
     notes.push(parsed.ai_note.trim());
   }
-  if (!matchWalletByName(parsed.wallet_name, wallets)) {
+  if (!matchWalletByName(parsed.wallet_name, wallets) && !isAmbiguousShopeeText(parsed.wallet_name)) {
     notes.push(`Dompet default: ${matchedWallet.name}`);
   }
-  if (txType === 'transfer' && !matchedDest) {
-    notes.push('Dompet tujuan belum dikenali otomatis, silakan cek sebelum menyetujui.');
-  }
+
+  const initialDraft: MatchedTransactionDraft = {
+    title: (parsed.title ?? text).trim().slice(0, 120) || 'Transaksi Telegram',
+    amount,
+    type: txType,
+    wallet_name: matchedWallet.name,
+    wallet_id: matchedWallet.id,
+    destination_wallet_name: matchedDest?.name ?? null,
+    destination_wallet_id: matchedDest?.id ?? null,
+    category_name: matchedCategory?.name ?? null,
+    category_id: matchedCategory?.id ?? null,
+    transaction_date: validDate,
+    ai_note: notes.length > 0 ? notes.join(' • ') : null,
+  };
+
+  const guarded = applyDebtRepaymentAndAmbiguityGuards({
+    text,
+    draft: initialDraft,
+    wallets,
+    rawAmbiguity: parsed.ambiguity,
+    isRevision: false,
+    rawWalletName: parsed.wallet_name,
+    rawDestWalletName: parsed.destination_wallet_name,
+  });
 
   return {
     intent: 'log_transaction',
-    transaction: {
-      title: (parsed.title ?? text).trim().slice(0, 120) || 'Transaksi Telegram',
-      amount,
-      type: txType,
-      wallet_name: matchedWallet.name,
-      wallet_id: matchedWallet.id,
-      destination_wallet_name: matchedDest?.name ?? null,
-      destination_wallet_id: matchedDest?.id ?? null,
-      category_name: matchedCategory?.name ?? null,
-      category_id: matchedCategory?.id ?? null,
-      transaction_date: validDate,
-      ai_note: notes.length > 0 ? notes.join(' • ') : null,
-    },
+    transaction: guarded.draft,
+    ambiguity: guarded.ambiguity,
   };
 }

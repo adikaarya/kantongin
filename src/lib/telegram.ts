@@ -1,14 +1,16 @@
 import 'server-only';
 
-interface TelegramInlineButton {
+export interface TelegramInlineButton {
   text: string;
   callback_data: string;
 }
 
+export interface TelegramReplyMarkup {
+  inline_keyboard: TelegramInlineButton[][];
+}
+
 interface TelegramSendOptions {
-  reply_markup?: {
-    inline_keyboard: TelegramInlineButton[][];
-  };
+  reply_markup?: TelegramReplyMarkup;
   disable_web_page_preview?: boolean;
 }
 
@@ -57,14 +59,15 @@ export async function sendTelegramMessage(
 export async function editTelegramMessage(
   chatId: number | string,
   messageId: number,
-  htmlText: string
+  htmlText: string,
+  replyMarkup?: TelegramReplyMarkup
 ) {
   return callTelegram('editMessageText', {
     chat_id: chatId,
     message_id: messageId,
     text: htmlText,
     parse_mode: 'HTML',
-    reply_markup: { inline_keyboard: [] },
+    reply_markup: replyMarkup ?? { inline_keyboard: [] },
   });
 }
 

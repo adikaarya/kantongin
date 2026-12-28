@@ -2,11 +2,13 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { createInitialDemoState } from '@/lib/demo-data';
-import { getJakartaMonthYear } from '@/lib/format';
+import { getActiveBudgetCycle, getJakartaDateString, getJakartaMonthYear } from '@/lib/format';
 import type {
   BillingCycle,
+  BudgetCycleStartDay,
   BucketType,
   DemoState,
+  Installment,
   TransactionStatus,
   TransactionType,
   WalletType,
@@ -35,6 +37,7 @@ interface AppContextValue {
   loginWithPasscode: (passcode: string) => Promise<{ ok: boolean; error?: string }>;
   logout: () => Promise<void>;
   // Demo mutations (strictly local state, never touch Supabase)
+  setDemoBudgetCycleStartDay: (startDay: BudgetCycleStartDay) => void;
   updateDemoTransactionStatus: (id: string, status: TransactionStatus) => void;
   deleteDemoTransaction: (id: string) => void;
   addDemoTransaction: (payload: {
@@ -54,6 +57,7 @@ interface AppContextValue {
       initial_balance?: number;
       credit_limit?: number | null;
       billing_date?: number | null;
+      due_date?: number | null;
     }
   ) => void;
   addDemoWallet: (payload: {
@@ -63,6 +67,7 @@ interface AppContextValue {
     initial_balance: number;
     credit_limit: number | null;
     billing_date: number | null;
+    due_date: number | null;
     icon: string | null;
   }) => void;
   deleteDemoWallet: (id: string) => void;
@@ -76,6 +81,21 @@ interface AppContextValue {
   }) => void;
   toggleDemoSubscription: (id: string, is_active: boolean) => void;
   deleteDemoSubscription: (id: string) => void;
+  addDemoInstallment: (payload: {
+    name: string;
+    wallet_id: string;
+    total_amount: number;
+    monthly_amount: number;
+    total_months: number;
+    paid_months: number;
+    due_day: number;
+    notes: string | null;
+  }) => void;
+  payDemoInstallmentMonth: (
+    id: string,
+    opts: { logTransfer: boolean; sourceWalletId?: string }
+  ) => { ok: boolean; loggedTransfer: boolean; paidOff: boolean };
+  deleteDemoInstallment: (id: string) => void;
   updateDemoBudget: (category_id: string, month_year: string, limit_amount: number) => void;
   addDemoCategory: (payload: {
     name: string;
@@ -125,9 +145,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
       const savedDemo = localStorage.getItem(DEMO_STORAGE_KEY);
       if (savedDemo) {
-        const parsed = JSON.parse(savedDemo) as DemoState;
+        const parsed = JSON.parse(savedDemo) as Partial<DemoState>;
         if (parsed && Array.isArray(parsed.wallets) && Array.isArray(parsed.transactions)) {
-          setDemoState(parsed);
+          const fallback = createInitialDemoState();
+          const defaultDueMap = new Map(fallback.wallets.map((w) => [w.id, w.due_date ?? null]));
+          setDemoState({
+            budgetCycleStartDay: parsed.budgetCycleStartDay === 1 ? 1 : 25,
+            wallets: parsed.wallets.map((w) => ({
+              ...w,
+              due_date:
+                w.due_date !== undefined ? w.due_date : (defaultDueMap.get(w.id) ?? null),
+            })),
+            categories: Array.isArray(parsed.categories) ? parsed.categories : fallback.categories,
+            monthlyBudgets: Array.isArray(parsed.monthlyBudgets)
+              ? parsed.monthlyBudgets
+              : fallback.monthlyBudgets,
+            transactions: parsed.transactions,
+            subscriptions: Array.isArray(parsed.subscriptions)
+              ? parsed.subscriptions
+              : fallback.subscriptions,
+            installments: Array.isArray(parsed.installments)
+              ? parsed.installments
+              : fallback.installments,
+          });
         }
       }
     } catch {
@@ -328,6 +368,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [demoState, persistDemo]
   );
 
+  const setDemoBudgetCycleStartDay = useCallback(
+    (startDay: BudgetCycleStartDay) => {
+      const cycleKey = getActiveBudgetCycle(startDay).monthYearKey;
+      const missingBudgets = demoState.categories
+        .filter((c) => c.bucket !== 'pemasukan')
+        .filter(
+          (c) =>
+            !demoState.monthlyBudgets.some(
+              (mb) => mb.category_id === c.id && mb.month_year === cycleKey
+            )
+        )
+        .map((c) => ({
+          id: makeId('mb-demo'),
+          category_id: c.id,
+          month_year: cycleKey,
+          limit_amount: c.default_budget,
+        }));
+      persistDemo({
+        ...demoState,
+        budgetCycleStartDay: startDay,
+        monthlyBudgets:
+          missingBudgets.length > 0
+            ? [...demoState.monthlyBudgets, ...missingBudgets]
+            : demoState.monthlyBudgets,
+      });
+    },
+    [demoState, persistDemo]
+  );
+
   const updateDemoWallet = useCallback(
     (
       id: string,
@@ -337,6 +406,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         initial_balance?: number;
         credit_limit?: number | null;
         billing_date?: number | null;
+        due_date?: number | null;
       }
     ) => {
       persistDemo({
@@ -355,6 +425,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       initial_balance: number;
       credit_limit: number | null;
       billing_date: number | null;
+      due_date: number | null;
       icon: string | null;
     }) => {
       persistDemo({
@@ -415,6 +486,115 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       persistDemo({
         ...demoState,
         subscriptions: demoState.subscriptions.filter((s) => s.id !== id),
+      });
+    },
+    [demoState, persistDemo]
+  );
+
+  const addDemoInstallment = useCallback(
+    (payload: {
+      name: string;
+      wallet_id: string;
+      total_amount: number;
+      monthly_amount: number;
+      total_months: number;
+      paid_months: number;
+      due_day: number;
+      notes: string | null;
+    }) => {
+      const totalMonths = Math.max(1, Math.round(payload.total_months));
+      const paidMonths = Math.min(totalMonths, Math.max(0, Math.round(payload.paid_months)));
+      const newItem: Installment = {
+        id: makeId('inst-demo'),
+        name: payload.name.trim(),
+        wallet_id: payload.wallet_id,
+        total_amount: Math.round(payload.total_amount),
+        monthly_amount: Math.round(payload.monthly_amount),
+        total_months: totalMonths,
+        paid_months: paidMonths,
+        due_day: Math.min(31, Math.max(1, Math.round(payload.due_day))),
+        status: paidMonths >= totalMonths ? 'paid_off' : 'active',
+        notes: payload.notes?.trim() || null,
+      };
+      persistDemo({
+        ...demoState,
+        installments: [...demoState.installments, newItem].sort((a, b) => a.due_day - b.due_day),
+      });
+    },
+    [demoState, persistDemo]
+  );
+
+  const payDemoInstallmentMonth = useCallback(
+    (id: string, opts: { logTransfer: boolean; sourceWalletId?: string }) => {
+      const target = demoState.installments.find((i) => i.id === id);
+      if (!target || target.status === 'paid_off' || target.paid_months >= target.total_months) {
+        return { ok: false, loggedTransfer: false, paidOff: false };
+      }
+
+      const nextPaid = Math.min(target.total_months, target.paid_months + 1);
+      const paidOff = nextPaid >= target.total_months;
+      const nextInstallments = demoState.installments.map((i) =>
+        i.id === id
+          ? {
+              ...i,
+              paid_months: nextPaid,
+              status: paidOff ? ('paid_off' as const) : ('active' as const),
+            }
+          : i
+      );
+
+      let nextTransactions = demoState.transactions;
+      let loggedTransfer = false;
+
+      if (opts.logTransfer) {
+        const sourceWallet =
+          (opts.sourceWalletId
+            ? demoState.wallets.find((w) => w.id === opts.sourceWalletId)
+            : undefined) ??
+          demoState.wallets.find((w) => w.name.toLowerCase() === 'bca') ??
+          demoState.wallets.find((w) => w.type === 'bank');
+
+        if (sourceWallet && sourceWallet.id !== target.wallet_id) {
+          const newTx = {
+            id: makeId('tx-demo-inst'),
+            title: `Bayar Cicilan ${target.name} (${nextPaid}/${target.total_months})`,
+            amount: Math.round(target.monthly_amount),
+            type: 'transfer' as const,
+            wallet_id: sourceWallet.id,
+            destination_wallet_id: target.wallet_id,
+            category_id: null,
+            transaction_date: getJakartaDateString(),
+            status: 'approved' as const,
+            source: 'web' as const,
+            raw_input: null,
+            ai_note: `Pembayaran cicilan ke-${nextPaid} dari ${target.total_months}`,
+          };
+          nextTransactions = [newTx, ...demoState.transactions].sort((a, b) => {
+            if (a.transaction_date !== b.transaction_date) {
+              return b.transaction_date.localeCompare(a.transaction_date);
+            }
+            return b.id.localeCompare(a.id);
+          });
+          loggedTransfer = true;
+        }
+      }
+
+      persistDemo({
+        ...demoState,
+        installments: nextInstallments,
+        transactions: nextTransactions,
+      });
+
+      return { ok: true, loggedTransfer, paidOff };
+    },
+    [demoState, persistDemo]
+  );
+
+  const deleteDemoInstallment = useCallback(
+    (id: string) => {
+      persistDemo({
+        ...demoState,
+        installments: demoState.installments.filter((i) => i.id !== id),
       });
     },
     [demoState, persistDemo]
@@ -518,6 +698,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         resetDemoData,
         loginWithPasscode,
         logout,
+        setDemoBudgetCycleStartDay,
         updateDemoTransactionStatus,
         deleteDemoTransaction,
         addDemoTransaction,
@@ -527,6 +708,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         addDemoSubscription,
         toggleDemoSubscription,
         deleteDemoSubscription,
+        addDemoInstallment,
+        payDemoInstallmentMonth,
+        deleteDemoInstallment,
         updateDemoBudget,
         addDemoCategory,
         deleteDemoCategory,

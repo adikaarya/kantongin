@@ -4,6 +4,17 @@ export type TransactionType = 'expense' | 'income' | 'transfer';
 export type TransactionStatus = 'pending' | 'approved' | 'discarded';
 export type TransactionSource = 'telegram' | 'web';
 export type BillingCycle = 'monthly' | 'yearly';
+export type BudgetCycleStartDay = 1 | 25;
+export type InstallmentStatus = 'active' | 'paid_off';
+
+export interface BudgetCycleInfo {
+  startDay: BudgetCycleStartDay;
+  startDate: string;
+  endDate: string;
+  remainingDays: number;
+  cycleLabel: string;
+  monthYearKey: string;
+}
 
 export interface Wallet {
   id: string;
@@ -13,6 +24,7 @@ export interface Wallet {
   initial_balance: number;
   credit_limit: number | null;
   billing_date: number | null;
+  due_date: number | null;
   icon: string | null;
 }
 
@@ -21,6 +33,27 @@ export interface WalletBalance extends Wallet {
   total_expense: number;
   current_balance: number;
   remaining_limit: number | null;
+}
+
+export interface Installment {
+  id: string;
+  name: string;
+  wallet_id: string;
+  total_amount: number;
+  monthly_amount: number;
+  total_months: number;
+  paid_months: number;
+  due_day: number;
+  status: InstallmentStatus;
+  notes: string | null;
+}
+
+export interface EnrichedInstallment extends Installment {
+  wallet_name: string;
+  wallet_type: WalletType | null;
+  remaining_months: number;
+  remaining_amount: number;
+  progress_pct: number;
 }
 
 export interface Category {
@@ -63,6 +96,7 @@ export interface Transaction {
   source: TransactionSource;
   raw_input: string | null;
   ai_note: string | null;
+  created_at?: string;
 }
 
 export interface EnrichedTransaction extends Transaction {
@@ -112,6 +146,8 @@ export interface BucketSummary {
 export interface DashboardData {
   todayDate: string;
   monthYear: string;
+  budgetCycleStartDay: BudgetCycleStartDay;
+  cycle: BudgetCycleInfo;
   remainingDays: number;
   remainingDailyBudget: number;
   monthlyExpenseBudget: number;
@@ -121,16 +157,19 @@ export interface DashboardData {
   buckets: BucketSummary[];
   recentTransactions: EnrichedTransaction[];
   pendingTransactions: EnrichedTransaction[];
+  negativeLiquidWallets: WalletBalance[];
   wallets: Wallet[];
   categories: Category[];
 }
 
 export interface DemoState {
+  budgetCycleStartDay: BudgetCycleStartDay;
   wallets: Wallet[];
   categories: Category[];
   monthlyBudgets: MonthlyBudget[];
   transactions: Transaction[];
   subscriptions: RecurringSubscription[];
+  installments: Installment[];
 }
 
 export type BotActionType =
@@ -138,7 +177,9 @@ export type BotActionType =
   | 'create_category'
   | 'delete_category'
   | 'delete_transaction'
-  | 'reconcile_wallet';
+  | 'reconcile_wallet'
+  | 'resolve_ambiguity'
+  | 'create_installment';
 
 export interface BotPendingAction {
   id: string;

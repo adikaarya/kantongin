@@ -73,6 +73,14 @@ export async function POST(request: Request) {
       isCredit && rawBilling !== null && Number.isFinite(rawBilling)
         ? Math.min(31, Math.max(1, Math.round(rawBilling)))
         : null;
+    const rawDue =
+      body.due_date !== null && body.due_date !== undefined && body.due_date !== ''
+        ? Number(body.due_date)
+        : null;
+    const due_date =
+      isCredit && rawDue !== null && Number.isFinite(rawDue)
+        ? Math.min(31, Math.max(1, Math.round(rawDue)))
+        : null;
 
     if (!Number.isFinite(initial_balance)) {
       return NextResponse.json({ error: 'Saldo awal harus berupa angka.' }, { status: 400 });
@@ -88,6 +96,7 @@ export async function POST(request: Request) {
         initial_balance,
         credit_limit,
         billing_date,
+        due_date,
         icon: typeof body.icon === 'string' && body.icon.trim() ? body.icon.trim() : null,
       })
       .select('*')

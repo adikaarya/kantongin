@@ -3,6 +3,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  CalendarClock,
+  Check,
+  CheckCircle2,
   CreditCard,
   Pencil,
   Plus,
@@ -15,12 +18,13 @@ import { WalletGlyph } from '@/components/Icons';
 import { Modal } from '@/components/Modal';
 import { MoneyText } from '@/components/MoneyText';
 import { useApp } from '@/context/AppContext';
-import { enrichSubscriptions } from '@/lib/dashboard-helpers';
+import { enrichInstallments, enrichSubscriptions } from '@/lib/dashboard-helpers';
 import { computeDemoWalletBalances } from '@/lib/demo-analytics';
-import { getCreditUsage } from '@/lib/format';
+import { getCreditUsage, getDaysUntilDueDay, isLiquidWalletType } from '@/lib/format';
 import type {
   BillingCycle,
   Category,
+  EnrichedInstallment,
   EnrichedSubscription,
   WalletBalance,
   WalletType,
@@ -44,11 +48,15 @@ export default function WalletsPage() {
     addDemoSubscription,
     toggleDemoSubscription,
     deleteDemoSubscription,
+    addDemoInstallment,
+    payDemoInstallmentMonth,
+    deleteDemoInstallment,
     showToast,
   } = useApp();
 
   const [realWallets, setRealWallets] = useState<WalletBalance[]>([]);
   const [realSubs, setRealSubs] = useState<EnrichedSubscription[]>([]);
+  const [realInstallments, setRealInstallments] = useState<EnrichedInstallment[]>([]);
   const [realCategories, setRealCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -60,6 +68,7 @@ export default function WalletsPage() {
     initial_balance: '0',
     credit_limit: '',
     billing_date: '',
+    due_date: '',
   });
 
   // Add wallet modal state
@@ -71,6 +80,7 @@ export default function WalletsPage() {
     initial_balance: '0',
     credit_limit: '',
     billing_date: '',
+    due_date: '',
   });
 
   // Add subscription modal state
@@ -84,6 +94,24 @@ export default function WalletsPage() {
     category_id: '',
   });
 
+  // Add installment modal state
+  const [addInstOpen, setAddInstOpen] = useState(false);
+  const [newInst, setNewInst] = useState({
+    name: '',
+    wallet_id: '',
+    total_amount: '',
+    monthly_amount: '',
+    total_months: '6',
+    paid_months: '0',
+    due_day: '20',
+    notes: '',
+  });
+
+  // Pay installment month modal state
+  const [payTarget, setPayTarget] = useState<EnrichedInstallment | null>(null);
+  const [logTransfer, setLogTransfer] = useState(true);
+  const [paySourceWalletId, setPaySourceWalletId] = useState('');
+
   const [saving, setSaving] = useState(false);
 
   const demoWallets = useMemo(() => computeDemoWalletBalances(demoState), [demoState]);
@@ -91,19 +119,31 @@ export default function WalletsPage() {
     () => enrichSubscriptions(demoState.subscriptions, demoState.wallets, demoState.categories),
     [demoState]
   );
+  const demoInstallments = useMemo(
+    () => enrichInstallments(demoState.installments, demoState.wallets),
+    [demoState]
+  );
 
   const fetchRealWallets = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/wallets', { cache: 'no-store' });
-      const json = await res.json();
-      if (!res.ok) {
-        showToast(json.error ?? 'Gagal memuat dompet.', 'rose');
+      const [walletsRes, instRes] = await Promise.all([
+        fetch('/api/wallets', { cache: 'no-store' }),
+        fetch('/api/installments', { cache: 'no-store' }),
+      ]);
+      const walletsJson = await walletsRes.json();
+      if (!walletsRes.ok) {
+        showToast(walletsJson.error ?? 'Gagal memuat dompet.', 'rose');
         return;
       }
-      setRealWallets(json.wallets ?? []);
-      setRealSubs(json.subscriptions ?? []);
-      setRealCategories(json.categories ?? []);
+      setRealWallets(walletsJson.wallets ?? []);
+      setRealSubs(walletsJson.subscriptions ?? []);
+      setRealCategories(walletsJson.categories ?? []);
+
+      if (instRes.ok) {
+        const instJson = await instRes.json();
+        setRealInstallments(instJson.installments ?? []);
+      }
     } catch {
       showToast('Gagal terhubung ke server.', 'rose');
     } finally {
@@ -119,14 +159,15 @@ export default function WalletsPage() {
 
   const wallets = mode === 'demo' ? demoWallets : realWallets;
   const subscriptions = mode === 'demo' ? demoSubs : realSubs;
+  const installments = mode === 'demo' ? demoInstallments : realInstallments;
   const categories = mode === 'demo' ? demoState.categories : realCategories;
 
-  const liquidWallets = wallets.filter(
-    (w) => w.type === 'bank' || w.type === 'ewallet' || w.type === 'cash'
-  );
+  const liquidWallets = wallets.filter((w) => isLiquidWalletType(w.type));
   const creditWallets = wallets.filter(
     (w) => w.type === 'credit_card' || w.type === 'paylater'
   );
+  const activeInstallments = installments.filter((i) => i.status === 'active');
+  const paidOffInstallments = installments.filter((i) => i.status === 'paid_off');
 
   const totalLiquidBalance = liquidWallets.reduce(
     (sum, w) => sum + Number(w.current_balance ?? 0),
@@ -139,6 +180,10 @@ export default function WalletsPage() {
       (sum, s) => sum + (s.billing_cycle === 'yearly' ? s.amount / 12 : s.amount),
       0
     );
+  const monthlyInstTotal = activeInstallments.reduce(
+    (sum, i) => sum + Number(i.monthly_amount ?? 0),
+    0
+  );
 
   const openEditWallet = (w: WalletBalance) => {
     setEditingWallet(w);
@@ -148,6 +193,7 @@ export default function WalletsPage() {
       initial_balance: String(w.initial_balance ?? 0),
       credit_limit: w.credit_limit !== null ? String(w.credit_limit) : '',
       billing_date: w.billing_date !== null ? String(w.billing_date) : '',
+      due_date: w.due_date !== null && w.due_date !== undefined ? String(w.due_date) : '',
     });
   };
 
@@ -162,6 +208,7 @@ export default function WalletsPage() {
       credit_limit: isCredit ? Number(editForm.credit_limit || 0) : null,
       billing_date:
         isCredit && editForm.billing_date ? Number(editForm.billing_date) : null,
+      due_date: isCredit && editForm.due_date ? Number(editForm.due_date) : null,
     };
 
     if (mode === 'demo') {
@@ -207,6 +254,7 @@ export default function WalletsPage() {
       initial_balance: Number(newWallet.initial_balance || 0),
       credit_limit: isCredit ? Number(newWallet.credit_limit || 0) : null,
       billing_date: isCredit && newWallet.billing_date ? Number(newWallet.billing_date) : null,
+      due_date: isCredit && newWallet.due_date ? Number(newWallet.due_date) : null,
       icon: null,
     };
 
@@ -220,6 +268,7 @@ export default function WalletsPage() {
         initial_balance: '0',
         credit_limit: '',
         billing_date: '',
+        due_date: '',
       });
       showToast('Dompet baru ditambahkan (Demo Mode).', 'emerald');
       return;
@@ -245,6 +294,7 @@ export default function WalletsPage() {
         initial_balance: '0',
         credit_limit: '',
         billing_date: '',
+        due_date: '',
       });
       showToast('Dompet baru berhasil ditambahkan.', 'emerald');
       void fetchRealWallets();
@@ -346,13 +396,178 @@ export default function WalletsPage() {
     }
   };
 
+  const handleAddInstallment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newInst.name.trim();
+    const wallet_id = newInst.wallet_id || creditWallets[0]?.id || wallets[0]?.id || '';
+    const total_months = Math.round(Number(newInst.total_months));
+    const paid_months = Math.round(Number(newInst.paid_months || 0));
+    const due_day = Math.min(31, Math.max(1, Math.round(Number(newInst.due_day || 1))));
+    let total_amount = Number(newInst.total_amount || 0);
+    let monthly_amount = Number(newInst.monthly_amount || 0);
+
+    if (!name || !wallet_id || !Number.isFinite(total_months) || total_months < 1) {
+      showToast('Lengkapi nama, dompet, dan tenor cicilan.', 'rose');
+      return;
+    }
+
+    if (total_amount <= 0 && monthly_amount > 0) {
+      total_amount = Math.round(monthly_amount * total_months);
+    } else if (monthly_amount <= 0 && total_amount > 0) {
+      monthly_amount = Math.round(total_amount / total_months);
+    }
+
+    if (total_amount <= 0 || monthly_amount <= 0) {
+      showToast('Isi nominal total atau cicilan per bulan (> 0).', 'rose');
+      return;
+    }
+
+    const payload = {
+      name,
+      wallet_id,
+      total_amount: Math.round(total_amount),
+      monthly_amount: Math.round(monthly_amount),
+      total_months,
+      paid_months: Math.min(total_months, Math.max(0, paid_months)),
+      due_day,
+      notes: newInst.notes.trim() || null,
+    };
+
+    if (mode === 'demo') {
+      addDemoInstallment(payload);
+      setAddInstOpen(false);
+      setNewInst({
+        name: '',
+        wallet_id: '',
+        total_amount: '',
+        monthly_amount: '',
+        total_months: '6',
+        paid_months: '0',
+        due_day: '20',
+        notes: '',
+      });
+      showToast('Cicilan ditambahkan (Demo Mode).', 'emerald');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const res = await fetch('/api/installments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showToast(json.error ?? 'Gagal menambah cicilan.', 'rose');
+        return;
+      }
+      setAddInstOpen(false);
+      setNewInst({
+        name: '',
+        wallet_id: '',
+        total_amount: '',
+        monthly_amount: '',
+        total_months: '6',
+        paid_months: '0',
+        due_day: '20',
+        notes: '',
+      });
+      showToast('Cicilan berhasil ditambahkan.', 'emerald');
+      void fetchRealWallets();
+    } catch {
+      showToast('Koneksi bermasalah.', 'rose');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openPayModal = (inst: EnrichedInstallment) => {
+    const defaultSource =
+      liquidWallets.find((w) => w.name.toLowerCase() === 'bca')?.id ??
+      liquidWallets[0]?.id ??
+      '';
+    setPayTarget(inst);
+    setLogTransfer(true);
+    setPaySourceWalletId(defaultSource);
+  };
+
+  const handleConfirmPayMonth = async () => {
+    if (!payTarget) return;
+
+    if (mode === 'demo') {
+      const result = payDemoInstallmentMonth(payTarget.id, {
+        logTransfer,
+        sourceWalletId: paySourceWalletId || undefined,
+      });
+      setPayTarget(null);
+      if (result.ok) {
+        const msg = result.paidOff
+          ? `Selamat! Cicilan "${payTarget.name}" lunas!`
+          : `Cicilan "${payTarget.name}" bulan ini dicatat lunas${result.loggedTransfer ? ' + transfer tercatat' : ''}.`;
+        showToast(msg, 'emerald');
+      }
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/installments/${payTarget.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'pay_month',
+          log_transfer: logTransfer,
+          source_wallet_id: paySourceWalletId || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        showToast(json.error ?? 'Gagal mencatat pembayaran cicilan.', 'rose');
+        return;
+      }
+      const isPaidOff = json.installment?.status === 'paid_off';
+      setPayTarget(null);
+      showToast(
+        isPaidOff
+          ? `Selamat! Cicilan "${payTarget.name}" sudah lunas!`
+          : `Cicilan bulan ini tercatat${json.logged_transfer ? ' + transfer dibuat' : ''}.`,
+        'emerald'
+      );
+      void fetchRealWallets();
+    } catch {
+      showToast('Koneksi bermasalah.', 'rose');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteInstallment = async (inst: EnrichedInstallment) => {
+    if (mode === 'demo') {
+      deleteDemoInstallment(inst.id);
+      showToast(`Cicilan "${inst.name}" dihapus.`, 'info');
+      return;
+    }
+    try {
+      const res = await fetch(`/api/installments/${inst.id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        showToast('Gagal menghapus cicilan.', 'rose');
+        return;
+      }
+      showToast(`Cicilan "${inst.name}" berhasil dihapus.`, 'info');
+      void fetchRealWallets();
+    } catch {
+      showToast('Koneksi bermasalah.', 'rose');
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Page Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="text-xs font-medium uppercase tracking-wider text-violet-300">
-            Saldo &amp; Tagihan
+            Saldo, Tagihan &amp; Cicilan
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white mt-0.5">
             Dompet &amp; Langganan
@@ -403,10 +618,10 @@ export default function WalletsPage() {
         <div className="rounded-3xl surface-card p-5">
           <div className="flex items-center gap-2 text-xs text-[#A1A1B5]">
             <Repeat className="w-4 h-4 text-violet-400" />
-            <span>Beban Langganan / Bulan</span>
+            <span>Beban Langganan &amp; Cicilan</span>
           </div>
           <div className="text-xl sm:text-2xl font-bold text-violet-200 mt-1.5">
-            <MoneyText amount={monthlySubTotal} />
+            <MoneyText amount={monthlySubTotal + monthlyInstTotal} />
           </div>
         </div>
       </section>
@@ -415,39 +630,52 @@ export default function WalletsPage() {
       <section className="space-y-3.5">
         <h2 className="text-base sm:text-lg font-semibold text-white">Bank &amp; E-Wallet</h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {liquidWallets.map((w) => (
-            <div
-              key={w.id}
-              className="rounded-3xl surface-card p-5 flex flex-col justify-between gap-4 hover:border-[#323247] transition"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-11 h-11 rounded-2xl bg-violet-500/15 border border-violet-500/25 flex items-center justify-center text-violet-300 shrink-0">
-                    <WalletGlyph icon={w.icon} type={w.type} className="w-5 h-5" />
+          {liquidWallets.map((w) => {
+            const isNeg = Number(w.current_balance ?? 0) < 0;
+            return (
+              <div
+                key={w.id}
+                className={`rounded-3xl surface-card p-5 flex flex-col justify-between gap-4 transition ${
+                  isNeg ? 'border-rose-500/50 bg-rose-950/15' : 'hover:border-[#323247]'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className={`w-11 h-11 rounded-2xl border flex items-center justify-center shrink-0 ${
+                        isNeg
+                          ? 'bg-rose-500/20 border-rose-500/35 text-rose-300'
+                          : 'bg-violet-500/15 border-violet-500/25 text-violet-300'
+                      }`}
+                    >
+                      <WalletGlyph icon={w.icon} type={w.type} className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-white truncate">{w.name}</div>
+                      <div className="text-[11px] text-[#8C8CA3]">{WALLET_TYPE_LABELS[w.type]}</div>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-white truncate">{w.name}</div>
-                    <div className="text-[11px] text-[#8C8CA3]">{WALLET_TYPE_LABELS[w.type]}</div>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openEditWallet(w)}
+                    aria-label={`Edit ${w.name}`}
+                    className="rounded-lg p-1.5 text-[#8C8CA3] hover:bg-[#1D1D29] hover:text-white transition cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => openEditWallet(w)}
-                  aria-label={`Edit ${w.name}`}
-                  className="rounded-lg p-1.5 text-[#8C8CA3] hover:bg-[#1D1D29] hover:text-white transition cursor-pointer"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                </button>
-              </div>
 
-              <div>
-                <p className="text-xs text-[#6E6E85] truncate">{w.purpose ?? 'Operasional harian'}</p>
-                <div className="text-xl font-bold text-white mt-1">
-                  <MoneyText amount={Number(w.current_balance ?? 0)} />
+                <div>
+                  <p className="text-xs text-[#6E6E85] truncate">{w.purpose ?? 'Operasional harian'}</p>
+                  <div
+                    className={`text-xl font-bold mt-1 ${isNeg ? 'text-rose-300' : 'text-white'}`}
+                  >
+                    <MoneyText amount={Number(w.current_balance ?? 0)} />
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 
@@ -459,6 +687,14 @@ export default function WalletsPage() {
             const { limit, remaining, used, usagePct } = getCreditUsage(w);
             const barTone =
               usagePct >= 80 ? 'bg-rose-500' : usagePct >= 50 ? 'bg-amber-400' : 'bg-violet-400';
+            const dueDaysLeft =
+              w.due_date !== null && w.due_date !== undefined
+                ? getDaysUntilDueDay(w.due_date)
+                : null;
+            const dueSoon =
+              Number(w.current_balance ?? 0) < 0 &&
+              dueDaysLeft !== null &&
+              dueDaysLeft <= 3;
 
             return (
               <div
@@ -472,14 +708,30 @@ export default function WalletsPage() {
                     </div>
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-white truncate">{w.name}</div>
-                      <div className="text-[11px] text-[#8C8CA3] flex items-center gap-1.5">
+                      <div className="text-[11px] text-[#8C8CA3] flex items-center gap-1.5 flex-wrap">
                         <span>{WALLET_TYPE_LABELS[w.type]}</span>
                         {w.billing_date && (
                           <>
                             <span>•</span>
                             <span className="inline-flex items-center gap-1">
                               <Calendar className="w-3 h-3" />
-                              Tagihan tgl {w.billing_date}
+                              Cetak tgl {w.billing_date}
+                            </span>
+                          </>
+                        )}
+                        {w.due_date && (
+                          <>
+                            <span>•</span>
+                            <span
+                              className={`inline-flex items-center gap-1 font-medium ${
+                                dueSoon ? 'text-amber-300' : 'text-violet-300'
+                              }`}
+                            >
+                              <CalendarClock className="w-3 h-3" />
+                              Jatuh tempo tgl {w.due_date}
+                              {dueSoon && dueDaysLeft !== null
+                                ? ` (${dueDaysLeft === 0 ? 'hari ini' : `H-${dueDaysLeft}`})`
+                                : ''}
                             </span>
                           </>
                         )}
@@ -529,6 +781,157 @@ export default function WalletsPage() {
             );
           })}
         </div>
+      </section>
+
+      {/* Tagihan & Cicilan Aktif */}
+      <section className="rounded-3xl surface-card p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base sm:text-lg font-semibold text-white">
+              Tagihan &amp; Cicilan Aktif
+            </h2>
+            <p className="text-xs text-[#8C8CA3]">
+              Total cicilan aktif per bulan:{' '}
+              <span className="text-violet-300 font-semibold">
+                <MoneyText amount={monthlyInstTotal} />
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setNewInst((prev) => ({
+                ...prev,
+                wallet_id: prev.wallet_id || creditWallets[0]?.id || wallets[0]?.id || '',
+              }));
+              setAddInstOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-violet-500/35 bg-violet-500/10 hover:bg-violet-500/20 px-3 py-2 text-xs font-semibold text-violet-200 transition cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Tambah Cicilan</span>
+          </button>
+        </div>
+
+        {activeInstallments.length === 0 ? (
+          <div className="rounded-2xl border border-dashed border-[#242433] py-10 text-center text-sm text-[#6E6E85]">
+            Tidak ada cicilan aktif saat ini.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {activeInstallments.map((inst) => {
+              const daysLeft = getDaysUntilDueDay(inst.due_day);
+              const dueSoon = daysLeft <= 3;
+
+              return (
+                <div
+                  key={inst.id}
+                  className="rounded-2xl bg-[#111118] border border-[#242433] p-4 space-y-3"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-semibold text-white">{inst.name}</span>
+                        <span className="rounded-full bg-[#1D1D29] border border-[#2B2B3D] px-2 py-0.5 text-[10px] font-medium text-violet-200">
+                          {inst.wallet_name}
+                        </span>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                            dueSoon
+                              ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                              : 'bg-[#1D1D29] border-[#2B2B3D] text-[#A1A1B5]'
+                          }`}
+                        >
+                          JT tgl {inst.due_day}
+                          {dueSoon ? ` (${daysLeft === 0 ? 'hari ini' : `H-${daysLeft}`})` : ''}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#8C8CA3]">
+                        <span className="text-white font-semibold">
+                          <MoneyText amount={inst.monthly_amount} />
+                        </span>
+                        /bln • Sisa{' '}
+                        <span className="text-rose-300 font-semibold">
+                          <MoneyText amount={inst.remaining_amount} />
+                        </span>{' '}
+                        ({inst.remaining_months}x lagi)
+                      </p>
+                      {inst.notes && (
+                        <p className="text-[11px] text-[#6E6E85]">{inst.notes}</p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openPayModal(inst)}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3 py-2 text-xs font-semibold text-white transition cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Bayar Bulan Ini</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteInstallment(inst)}
+                        aria-label={`Hapus cicilan ${inst.name}`}
+                        className="rounded-xl border border-[#242433] bg-[#15151E] hover:bg-rose-500/15 hover:border-rose-500/35 p-2 text-[#6E6E85] hover:text-rose-300 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[#A1A1B5] font-medium">
+                        Cicilan {inst.paid_months}/{inst.total_months}
+                      </span>
+                      <span className="text-[#8C8CA3] tabular-nums">
+                        {inst.progress_pct.toFixed(0)}% • Total <MoneyText amount={inst.total_amount} />
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-[#242433] overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-violet-400 transition-all duration-500"
+                        style={{ width: `${inst.progress_pct}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {paidOffInstallments.length > 0 && (
+          <div className="pt-2 border-t border-[#242433]/60 space-y-2">
+            <p className="text-xs font-medium text-emerald-300 flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Sudah Lunas ({paidOffInstallments.length})</span>
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {paidOffInstallments.map((inst) => (
+                <div
+                  key={inst.id}
+                  className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200"
+                >
+                  <span className="font-medium">{inst.name}</span>
+                  <span className="text-emerald-300/75">
+                    {inst.total_months}/{inst.total_months}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteInstallment(inst)}
+                    aria-label={`Hapus ${inst.name}`}
+                    className="text-emerald-300/60 hover:text-rose-300 transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Langganan Aktif */}
@@ -625,7 +1028,7 @@ export default function WalletsPage() {
         open={Boolean(editingWallet)}
         onClose={() => setEditingWallet(null)}
         title={`Edit Dompet — ${editingWallet?.name ?? ''}`}
-        subtitle="Perbarui saldo awal, limit kredit, atau tanggal tagihan."
+        subtitle="Perbarui saldo awal, limit kredit, tanggal cetak, atau jatuh tempo."
       >
         <form onSubmit={handleSaveEditWallet} className="space-y-4">
           <div>
@@ -660,7 +1063,7 @@ export default function WalletsPage() {
             />
           </div>
           {(editingWallet?.type === 'credit_card' || editingWallet?.type === 'paylater') && (
-            <div className="grid grid-cols-2 gap-3">
+            <>
               <div>
                 <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">
                   Limit Kredit (Rp)
@@ -673,20 +1076,36 @@ export default function WalletsPage() {
                   className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">
-                  Tanggal Tagihan (1–31)
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={31}
-                  value={editForm.billing_date}
-                  onChange={(e) => setEditForm((f) => ({ ...f, billing_date: e.target.value }))}
-                  className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">
+                    Tgl Cetak Tagihan (1–31)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={editForm.billing_date}
+                    onChange={(e) => setEditForm((f) => ({ ...f, billing_date: e.target.value }))}
+                    className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">
+                    Tgl Jatuh Tempo (1–31)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={editForm.due_date}
+                    onChange={(e) => setEditForm((f) => ({ ...f, due_date: e.target.value }))}
+                    placeholder="Misal: 15"
+                    className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+                  />
+                </div>
               </div>
-            </div>
+            </>
           )}
           <button
             type="submit"
@@ -756,7 +1175,7 @@ export default function WalletsPage() {
           </div>
 
           {(newWallet.type === 'credit_card' || newWallet.type === 'paylater') && (
-            <div className="grid grid-cols-2 gap-3">
+            <>
               <div>
                 <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Limit Kredit</label>
                 <input
@@ -767,18 +1186,32 @@ export default function WalletsPage() {
                   className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Tgl Tagihan</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={31}
-                  value={newWallet.billing_date}
-                  onChange={(e) => setNewWallet((f) => ({ ...f, billing_date: e.target.value }))}
-                  className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Tgl Cetak Tagihan</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={newWallet.billing_date}
+                    onChange={(e) => setNewWallet((f) => ({ ...f, billing_date: e.target.value }))}
+                    className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Tgl Jatuh Tempo</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={newWallet.due_date}
+                    onChange={(e) => setNewWallet((f) => ({ ...f, due_date: e.target.value }))}
+                    placeholder="Misal: 15"
+                    className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+                  />
+                </div>
               </div>
-            </div>
+            </>
           )}
 
           <button
@@ -789,6 +1222,199 @@ export default function WalletsPage() {
             {saving ? 'Menambahkan...' : 'Tambahkan Dompet'}
           </button>
         </form>
+      </Modal>
+
+      {/* Add Installment Modal */}
+      <Modal
+        open={addInstOpen}
+        onClose={() => setAddInstOpen(false)}
+        title="Tambah Cicilan Baru"
+        subtitle="Pantau progres tenor, sisa nominal, dan tanggal jatuh tempo cicilan."
+      >
+        <form onSubmit={handleAddInstallment} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Nama Cicilan</label>
+            <input
+              type="text"
+              required
+              placeholder="Misal: iPhone 16 Pro"
+              value={newInst.name}
+              onChange={(e) => setNewInst((f) => ({ ...f, name: e.target.value }))}
+              className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#7C3AED]"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Dompet / Kartu</label>
+              <select
+                value={newInst.wallet_id}
+                onChange={(e) => setNewInst((f) => ({ ...f, wallet_id: e.target.value }))}
+                className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3 py-2.5 text-sm text-white focus:outline-none focus:border-[#7C3AED]"
+              >
+                {wallets.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Jatuh Tempo (1–31)</label>
+              <input
+                type="number"
+                min={1}
+                max={31}
+                required
+                value={newInst.due_day}
+                onChange={(e) => setNewInst((f) => ({ ...f, due_day: e.target.value }))}
+                className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Total Cicilan (Rp)</label>
+              <input
+                type="number"
+                min={0}
+                placeholder="6000000"
+                value={newInst.total_amount}
+                onChange={(e) => setNewInst((f) => ({ ...f, total_amount: e.target.value }))}
+                className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Per Bulan (opsional)</label>
+              <input
+                type="number"
+                min={0}
+                placeholder="Otomatis dihitung"
+                value={newInst.monthly_amount}
+                onChange={(e) => setNewInst((f) => ({ ...f, monthly_amount: e.target.value }))}
+                className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Tenor (bulan)</label>
+              <input
+                type="number"
+                min={1}
+                required
+                value={newInst.total_months}
+                onChange={(e) => setNewInst((f) => ({ ...f, total_months: e.target.value }))}
+                className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Sudah Dibayar (x)</label>
+              <input
+                type="number"
+                min={0}
+                value={newInst.paid_months}
+                onChange={(e) => setNewInst((f) => ({ ...f, paid_months: e.target.value }))}
+                className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white tabular-nums focus:outline-none focus:border-[#7C3AED]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">Catatan (opsional)</label>
+            <input
+              type="text"
+              placeholder="Misal: Cicilan 0%"
+              value={newInst.notes}
+              onChange={(e) => setNewInst((f) => ({ ...f, notes: e.target.value }))}
+              className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-[#7C3AED]"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-50 py-3 text-sm font-semibold text-white transition cursor-pointer"
+          >
+            {saving ? 'Menyimpan...' : 'Simpan Cicilan'}
+          </button>
+        </form>
+      </Modal>
+
+      {/* Pay Installment Month Modal */}
+      <Modal
+        open={Boolean(payTarget)}
+        onClose={() => {
+          if (!saving) setPayTarget(null);
+        }}
+        title="Bayar Cicilan Bulan Ini"
+        subtitle="Tambahkan progres pembayaran cicilan dan opsional catat transfer pelunasan."
+      >
+        {payTarget && (
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-[#242433] bg-[#111118] p-4 space-y-1">
+              <div className="text-sm font-semibold text-white">{payTarget.name}</div>
+              <p className="text-xs text-[#A1A1B5]">
+                Cicilan ke-{payTarget.paid_months + 1} dari {payTarget.total_months} → {payTarget.wallet_name}
+              </p>
+              <div className="text-lg font-bold text-emerald-300 pt-1">
+                <MoneyText amount={payTarget.monthly_amount} />
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-[#D4D4E5] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={logTransfer}
+                onChange={(e) => setLogTransfer(e.target.checked)}
+                className="mt-0.5 rounded border-[#242433] accent-[#7C3AED]"
+              />
+              <span>
+                Catat juga sebagai transaksi <b>transfer</b> pembayaran tagihan ke {payTarget.wallet_name}
+              </span>
+            </label>
+
+            {logTransfer && (
+              <div>
+                <label className="block text-xs font-medium text-[#A1A1B5] mb-1.5">
+                  Sumber Dana Transfer
+                </label>
+                <select
+                  value={paySourceWalletId}
+                  onChange={(e) => setPaySourceWalletId(e.target.value)}
+                  className="w-full rounded-xl bg-[#0B0B10] border border-[#242433] px-3 py-2.5 text-sm text-white focus:outline-none focus:border-[#7C3AED]"
+                >
+                  {liquidWallets.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setPayTarget(null)}
+                className="flex-1 rounded-xl border border-[#242433] bg-[#1D1D29] hover:bg-[#262637] py-2.5 text-sm font-medium text-[#A1A1B5] hover:text-white transition cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleConfirmPayMonth()}
+                className="flex-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 py-2.5 text-sm font-semibold text-white transition cursor-pointer"
+              >
+                {saving ? 'Memproses...' : '✅ Konfirmasi Bayar'}
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
 
       {/* Add Subscription Modal */}

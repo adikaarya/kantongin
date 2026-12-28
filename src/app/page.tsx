@@ -3,19 +3,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowRight,
   ArrowUpRight,
   CalendarClock,
   RefreshCw,
 } from 'lucide-react';
+import { CycleSwitcher } from '@/components/CycleSwitcher';
 import { MoneyText } from '@/components/MoneyText';
 import { PendingBanner } from '@/components/PendingBanner';
 import { TransactionRow } from '@/components/TransactionRow';
 import { useApp } from '@/context/AppContext';
 import { computeDemoDashboardData } from '@/lib/demo-analytics';
-import { formatDateID, formatMonthYearID } from '@/lib/format';
-import type { DashboardData } from '@/types/finance';
+import { formatDateID } from '@/lib/format';
+import type { BudgetCycleStartDay, DashboardData } from '@/types/finance';
 
 function statusBadgeClass(tone: 'emerald' | 'amber' | 'rose'): string {
   if (tone === 'rose') {
@@ -40,12 +42,15 @@ export default function DashboardPage() {
     mode,
     demoState,
     dataRevision,
+    setDemoBudgetCycleStartDay,
     updateDemoTransactionStatus,
+    bumpRevision,
     showToast,
   } = useApp();
 
   const [realData, setRealData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(false);
+  const [switchingCycle, setSwitchingCycle] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const demoData = useMemo(() => computeDemoDashboardData(demoState), [demoState]);
@@ -75,6 +80,34 @@ export default function DashboardPage() {
   }, [mode, dataRevision, fetchRealDashboard]);
 
   const data = mode === 'demo' ? demoData : realData;
+
+  const handleCycleChange = async (nextStartDay: BudgetCycleStartDay) => {
+    if (mode === 'demo') {
+      setDemoBudgetCycleStartDay(nextStartDay);
+      showToast(`Siklus budget diubah ke tanggal ${nextStartDay} (Demo Mode).`, 'info');
+      return;
+    }
+
+    setSwitchingCycle(true);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ budget_cycle_start_day: nextStartDay }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(json.error ?? 'Gagal mengubah siklus budget.', 'rose');
+        return;
+      }
+      showToast(`Siklus budget diubah ke tanggal ${nextStartDay}.`, 'emerald');
+      bumpRevision();
+    } catch {
+      showToast('Koneksi bermasalah saat mengubah siklus.', 'rose');
+    } finally {
+      setSwitchingCycle(false);
+    }
+  };
 
   const handleReview = async (id: string, status: 'approved' | 'discarded') => {
     if (mode === 'demo') {
@@ -144,8 +177,8 @@ export default function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      {/* Page Intro */}
-      <div className="flex items-end justify-between gap-4">
+      {/* Page Intro + Cycle Switcher */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="text-xs font-medium uppercase tracking-wider text-violet-300">
             {formatDateID(data.todayDate)}
@@ -154,18 +187,70 @@ export default function DashboardPage() {
             Sekilas Hari Ini
           </h1>
         </div>
-        {mode === 'real' && (
-          <button
-            type="button"
-            onClick={() => void fetchRealDashboard()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#242433] bg-[#15151E] hover:bg-[#1D1D29] px-3 py-2 text-xs font-medium text-[#A1A1B5] hover:text-white transition cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span className="hidden sm:inline">Muat Ulang</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <CycleSwitcher
+            value={data.budgetCycleStartDay}
+            onChange={(next) => void handleCycleChange(next)}
+            disabled={switchingCycle || loading}
+          />
+          {mode === 'real' && (
+            <button
+              type="button"
+              onClick={() => void fetchRealDashboard()}
+              disabled={loading}
+              aria-label="Muat ulang"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#242433] bg-[#15151E] hover:bg-[#1D1D29] px-3 py-2 text-xs font-medium text-[#A1A1B5] hover:text-white transition cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Muat Ulang</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* High-Priority Negative Balance Alert Banner (bank/ewallet/cash ONLY) */}
+      {data.negativeLiquidWallets && data.negativeLiquidWallets.length > 0 && (
+        <section
+          role="alert"
+          className="rounded-3xl border border-rose-500/50 bg-rose-500/15 p-5 shadow-lg shadow-rose-950/30 space-y-3"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-2xl bg-rose-500/25 border border-rose-500/40 flex items-center justify-center text-rose-200 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <p className="text-sm font-bold text-rose-100">
+                  [PRIORITAS 1] Saldo Dompet Kas Negatif
+                </p>
+                <p className="text-xs text-rose-200/85">
+                  Periksa apakah ada top-up/transfer yang lupa dicatat atau perlu rekonsiliasi saldo:
+                </p>
+                <ul className="flex flex-wrap gap-2 pt-1">
+                  {data.negativeLiquidWallets.map((w) => (
+                    <li
+                      key={w.id}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-rose-950/70 border border-rose-500/35 px-2.5 py-1 text-xs font-semibold text-rose-100"
+                    >
+                      <span>{w.name}</span>
+                      <span className="text-rose-300">
+                        <MoneyText amount={Number(w.current_balance)} />
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+            <Link
+              href="/wallets"
+              className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 px-4 py-2.5 text-xs font-semibold text-white transition"
+            >
+              <span>Kelola Dompet</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+        </section>
+      )}
 
       {/* Pending Review Banner */}
       <PendingBanner
@@ -183,7 +268,9 @@ export default function DashboardPage() {
           <div>
             <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 backdrop-blur px-3 py-1 text-xs font-medium text-violet-100 mb-3">
               <CalendarClock className="w-3.5 h-3.5" />
-              <span>{data.remainingDays} hari tersisa di {formatMonthYearID(data.monthYear)}</span>
+              <span>
+                {data.remainingDays} hari tersisa • {data.cycle.cycleLabel}
+              </span>
             </div>
             <p className="text-sm font-medium text-violet-100/85">Sisa Budget Harian</p>
             <div className="text-3xl sm:text-5xl font-extrabold tracking-tight text-white mt-1">
@@ -218,12 +305,17 @@ export default function DashboardPage() {
         </div>
       </section>
 
-      {/* Progress Pengeluaran Bulan Ini (3 Buckets) */}
+      {/* Progress Pengeluaran Siklus Aktif (3 Buckets) */}
       <section className="space-y-3.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-base sm:text-lg font-semibold text-white">
-            Progress Pengeluaran Bulan Ini
-          </h2>
+          <div>
+            <h2 className="text-base sm:text-lg font-semibold text-white">
+              Progress Pengeluaran Siklus Ini
+            </h2>
+            <p className="text-xs text-[#6E6E85]">
+              Periode {data.cycle.cycleLabel} (mulai tgl {data.budgetCycleStartDay})
+            </p>
+          </div>
           <Link
             href="/budget"
             className="inline-flex items-center gap-1 text-xs font-medium text-violet-300 hover:text-violet-200 transition"

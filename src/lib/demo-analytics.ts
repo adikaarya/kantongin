@@ -1,12 +1,17 @@
 import type {
+  BudgetCycleInfo,
   DailyCashflow,
   DashboardData,
   DemoState,
   MonthlyBudgetProgress,
   WalletBalance,
 } from '@/types/finance';
-import { buildDashboardData } from './dashboard-helpers';
-import { getJakartaDateString, getJakartaMonthYear } from './format';
+import {
+  buildDashboardData,
+  computeCycleBudgetProgress,
+  getNegativeLiquidWallets,
+} from './dashboard-helpers';
+import { getActiveBudgetCycle, getJakartaDateString } from './format';
 
 export function computeDemoWalletBalances(state: DemoState): WalletBalance[] {
   const approved = state.transactions.filter((t) => t.status === 'approved');
@@ -35,6 +40,7 @@ export function computeDemoWalletBalances(state: DemoState): WalletBalance[] {
 
     return {
       ...w,
+      due_date: w.due_date ?? null,
       total_income: totalIncome,
       total_expense: totalExpense,
       current_balance: currentBalance,
@@ -45,46 +51,15 @@ export function computeDemoWalletBalances(state: DemoState): WalletBalance[] {
 
 export function computeDemoMonthlyBudgetProgress(
   state: DemoState,
-  monthYear: string = getJakartaMonthYear()
+  cycle?: BudgetCycleInfo
 ): MonthlyBudgetProgress[] {
-  const approvedInMonth = state.transactions.filter(
-    (t) => t.status === 'approved' && t.transaction_date.startsWith(monthYear)
-  );
-
-  return state.categories
-    .filter((c) => c.bucket !== 'pemasukan')
-    .map((c) => {
-      const override = state.monthlyBudgets.find(
-        (mb) => mb.category_id === c.id && mb.month_year === monthYear
-      );
-      const budgetLimit = Number(override ? override.limit_amount : c.default_budget);
-
-      // For tabungan bucket, count expenses or transfers assigned to the category
-      const spentAmount = approvedInMonth
-        .filter((t) => {
-          if (t.category_id !== c.id) return false;
-          if (t.type === 'expense') return true;
-          if (t.type === 'transfer' && c.bucket === 'tabungan') return true;
-          return false;
-        })
-        .reduce((sum, t) => sum + Number(t.amount), 0);
-
-      const remainingAmount = budgetLimit - spentAmount;
-      const usagePct =
-        budgetLimit > 0 ? Math.round((spentAmount / budgetLimit) * 1000) / 10 : 0;
-
-      return {
-        category_id: c.id,
-        category_name: c.name,
-        bucket: c.bucket,
-        icon: c.icon,
-        month_year: monthYear,
-        budget_limit: budgetLimit,
-        spent_amount: spentAmount,
-        remaining_amount: remainingAmount,
-        usage_pct: usagePct,
-      };
-    });
+  const activeCycle = cycle ?? getActiveBudgetCycle(state.budgetCycleStartDay ?? 25);
+  return computeCycleBudgetProgress({
+    categories: state.categories,
+    monthlyBudgets: state.monthlyBudgets,
+    approvedCycleTransactions: state.transactions,
+    cycle: activeCycle,
+  });
 }
 
 export function computeDemoDailyCashflow(state: DemoState): DailyCashflow[] {
@@ -119,9 +94,11 @@ export function computeDemoDailyCashflow(state: DemoState): DailyCashflow[] {
 
 export function computeDemoDashboardData(state: DemoState): DashboardData {
   const todayDate = getJakartaDateString();
-  const monthYear = getJakartaMonthYear();
-  const progressRows = computeDemoMonthlyBudgetProgress(state, monthYear);
+  const cycle = getActiveBudgetCycle(state.budgetCycleStartDay ?? 25, todayDate);
+  const progressRows = computeDemoMonthlyBudgetProgress(state, cycle);
   const dailyCashflowRows = computeDemoDailyCashflow(state);
+  const walletBalances = computeDemoWalletBalances(state);
+  const negativeLiquidWallets = getNegativeLiquidWallets(walletBalances);
 
   const sorted = [...state.transactions].sort((a, b) => {
     if (a.transaction_date !== b.transaction_date) {
@@ -135,10 +112,11 @@ export function computeDemoDashboardData(state: DemoState): DashboardData {
 
   return buildDashboardData({
     todayDate,
-    monthYear,
+    cycle,
     progressRows,
     dailyCashflowRows,
-    wallets: state.wallets,
+    wallets: walletBalances,
+    negativeLiquidWallets,
     categories: state.categories,
     recentApprovedTransactions,
     pendingTransactions,

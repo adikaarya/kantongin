@@ -53,6 +53,17 @@ export async function PATCH(
         updates.billing_date = val;
       }
     }
+    if ('due_date' in body) {
+      if (body.due_date === null || body.due_date === '') {
+        updates.due_date = null;
+      } else {
+        const val = Math.round(Number(body.due_date));
+        if (!Number.isFinite(val) || val < 1 || val > 31) {
+          return NextResponse.json({ error: 'Tanggal jatuh tempo harus antara 1–31.' }, { status: 400 });
+        }
+        updates.due_date = val;
+      }
+    }
     if ('icon' in body && typeof body.icon === 'string') {
       updates.icon = body.icon.trim() || null;
     }

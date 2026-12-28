@@ -1,13 +1,19 @@
 import type { DemoState } from '@/types/finance';
-import { clampDayInMonth, getJakartaDateString, getJakartaMonthYear } from './format';
+import {
+  clampDayInMonth,
+  getActiveBudgetCycle,
+  getJakartaDateString,
+  getJakartaMonthYear,
+  shiftJakartaDate,
+} from './format';
 
 export function createInitialDemoState(): DemoState {
   const today = getJakartaDateString();
   const monthYear = getJakartaMonthYear();
-  const currentDay = Number(today.slice(8, 10)) || 15;
+  const activeCycle = getActiveBudgetCycle(25, today);
 
-  // Keep sample dates within current month and never in the future
-  const d = (daysAgo: number) => clampDayInMonth(monthYear, Math.max(1, currentDay - daysAgo));
+  // Shift backwards from today so toggling Cycle 1 vs Cycle 25 realistically filters across months
+  const d = (daysAgo: number) => shiftJakartaDate(-daysAgo, today);
 
   const wallets: DemoState['wallets'] = [
     {
@@ -18,6 +24,7 @@ export function createInitialDemoState(): DemoState {
       initial_balance: 12500000,
       credit_limit: null,
       billing_date: null,
+      due_date: null,
       icon: 'landmark',
     },
     {
@@ -28,6 +35,7 @@ export function createInitialDemoState(): DemoState {
       initial_balance: 18400000,
       credit_limit: null,
       billing_date: null,
+      due_date: null,
       icon: 'piggy-bank',
     },
     {
@@ -38,6 +46,7 @@ export function createInitialDemoState(): DemoState {
       initial_balance: 850000,
       credit_limit: null,
       billing_date: null,
+      due_date: null,
       icon: 'wallet',
     },
     {
@@ -48,6 +57,7 @@ export function createInitialDemoState(): DemoState {
       initial_balance: 620000,
       credit_limit: null,
       billing_date: null,
+      due_date: null,
       icon: 'smartphone',
     },
     {
@@ -58,6 +68,7 @@ export function createInitialDemoState(): DemoState {
       initial_balance: 0,
       credit_limit: 6000000,
       billing_date: 5,
+      due_date: 15,
       icon: 'shopping-bag',
     },
     {
@@ -68,6 +79,7 @@ export function createInitialDemoState(): DemoState {
       initial_balance: 0,
       credit_limit: 15000000,
       billing_date: 20,
+      due_date: 5,
       icon: 'credit-card',
     },
   ];
@@ -90,14 +102,17 @@ export function createInitialDemoState(): DemoState {
     { id: 'c-freelance', name: 'Freelance & Bonus', bucket: 'pemasukan', icon: 'sparkles', default_budget: 0 },
   ];
 
-  const monthlyBudgets: DemoState['monthlyBudgets'] = categories
-    .filter((c) => c.bucket !== 'pemasukan')
-    .map((c) => ({
-      id: `mb-${c.id}-${monthYear}`,
-      category_id: c.id,
-      month_year: monthYear,
-      limit_amount: c.default_budget,
-    }));
+  const budgetMonthKeys = Array.from(new Set([monthYear, activeCycle.monthYearKey]));
+  const monthlyBudgets: DemoState['monthlyBudgets'] = budgetMonthKeys.flatMap((myKey) =>
+    categories
+      .filter((c) => c.bucket !== 'pemasukan')
+      .map((c) => ({
+        id: `mb-${c.id}-${myKey}`,
+        category_id: c.id,
+        month_year: myKey,
+        limit_amount: c.default_budget,
+      }))
+  );
 
   const transactions: DemoState['transactions'] = [
     // Pending AI Telegram transaction (shows review banner immediately!)
@@ -504,11 +519,40 @@ export function createInitialDemoState(): DemoState {
     },
   ];
 
+  const installments: DemoState['installments'] = [
+    {
+      id: 'inst-macbook',
+      name: 'MacBook Air M3',
+      wallet_id: 'w-cc',
+      total_amount: 16800000,
+      monthly_amount: 1400000,
+      total_months: 12,
+      paid_months: 5,
+      due_day: 20,
+      status: 'active',
+      notes: 'Cicilan 0% Kartu Kredit',
+    },
+    {
+      id: 'inst-monitor',
+      name: 'Monitor 4K Dell 27"',
+      wallet_id: 'w-spaylater',
+      total_amount: 4800000,
+      monthly_amount: 800000,
+      total_months: 6,
+      paid_months: 2,
+      due_day: 15,
+      status: 'active',
+      notes: 'Setup kerja WFH',
+    },
+  ];
+
   return {
+    budgetCycleStartDay: 25,
     wallets,
     categories,
     monthlyBudgets,
     transactions,
     subscriptions,
+    installments,
   };
 }

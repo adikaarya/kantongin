@@ -1,4 +1,10 @@
-import type { BucketType, WalletBalance } from '@/types/finance';
+import type {
+  BudgetCycleInfo,
+  BudgetCycleStartDay,
+  BucketType,
+  WalletBalance,
+  WalletType,
+} from '@/types/finance';
 
 const JAKARTA_TZ = 'Asia/Jakarta';
 
@@ -144,4 +150,155 @@ export function getCreditUsage(wallet: WalletBalance): {
   const used = Math.max(0, limit - remaining);
   const usagePct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
   return { limit, remaining, used, usagePct };
+}
+
+export function isLiquidWalletType(type: WalletType): boolean {
+  return type === 'bank' || type === 'ewallet' || type === 'cash';
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function formatShortDateID(dateStr: string, includeYear: boolean): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d) return dateStr;
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  return new Intl.DateTimeFormat('id-ID', {
+    day: 'numeric',
+    month: 'short',
+    ...(includeYear ? { year: 'numeric' } : {}),
+    timeZone: 'UTC',
+  }).format(dt);
+}
+
+export function getActiveBudgetCycle(
+  startDay: BudgetCycleStartDay = 25,
+  nowInJakarta: Date | string = new Date()
+): BudgetCycleInfo {
+  const todayStr =
+    typeof nowInJakarta === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(nowInJakarta)
+      ? nowInJakarta
+      : getJakartaDateString(typeof nowInJakarta === 'string' ? new Date(nowInJakarta) : nowInJakarta);
+
+  const [y, m, d] = todayStr.split('-').map(Number);
+
+  let startDate: string;
+  let endDate: string;
+  let monthYearKey: string;
+
+  if (startDay === 1) {
+    const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    startDate = `${y}-${pad2(m)}-01`;
+    endDate = `${y}-${pad2(m)}-${pad2(daysInMonth)}`;
+    monthYearKey = `${y}-${pad2(m)}`;
+  } else if (d >= 25) {
+    const nextY = m === 12 ? y + 1 : y;
+    const nextM = m === 12 ? 1 : m + 1;
+    startDate = `${y}-${pad2(m)}-25`;
+    endDate = `${nextY}-${pad2(nextM)}-24`;
+    monthYearKey = `${nextY}-${pad2(nextM)}`;
+  } else {
+    const prevY = m === 1 ? y - 1 : y;
+    const prevM = m === 1 ? 12 : m - 1;
+    startDate = `${prevY}-${pad2(prevM)}-25`;
+    endDate = `${y}-${pad2(m)}-24`;
+    monthYearKey = `${y}-${pad2(m)}`;
+  }
+
+  const todayMs = Date.UTC(y, m - 1, d);
+  const [endY, endM, endD] = endDate.split('-').map(Number);
+  const endMs = Date.UTC(endY, endM - 1, endD);
+  const remainingDays = Math.max(1, Math.round((endMs - todayMs) / 86_400_000) + 1);
+
+  const startYear = Number(startDate.slice(0, 4));
+  const cycleLabel =
+    startDay === 1
+      ? `1 – ${formatShortDateID(endDate, true)}`
+      : `${formatShortDateID(startDate, startYear !== endY)} – ${formatShortDateID(endDate, true)}`;
+
+  return {
+    startDay,
+    startDate,
+    endDate,
+    remainingDays,
+    cycleLabel,
+    monthYearKey,
+  };
+}
+
+/**
+ * Returns number of days from today (Asia/Jakarta) until the next occurrence
+ * of dueDay (1..31), clamping to the last day of shorter months.
+ */
+export function getDaysUntilDueDay(dueDay: number, todayDateStr?: string): number {
+  const safeDueDay = Math.min(31, Math.max(1, Math.round(dueDay)));
+  const todayStr = todayDateStr ?? getJakartaDateString();
+  const [y, m, d] = todayStr.split('-').map(Number);
+
+  const daysInThisMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const clampedThisMonth = Math.min(safeDueDay, daysInThisMonth);
+
+  if (clampedThisMonth >= d) {
+    return clampedThisMonth - d;
+  }
+
+  const nextY = m === 12 ? y + 1 : y;
+  const nextM = m === 12 ? 1 : m + 1;
+  const daysInNextMonth = new Date(Date.UTC(nextY, nextM, 0)).getUTCDate();
+  const clampedNextMonth = Math.min(safeDueDay, daysInNextMonth);
+
+  const todayMs = Date.UTC(y, m - 1, d);
+  const dueMs = Date.UTC(nextY, nextM - 1, clampedNextMonth);
+  return Math.max(0, Math.round((dueMs - todayMs) / 86_400_000));
+}
+
+/**
+ * Deterministic Indonesian amount parser supporting:
+ * 25000, 25.000, 25,000, Rp 25.000, 25k, 25rb, 25ribu, 25,5k, 1,2jt, 1.2jt, 1,2 juta, 1m
+ */
+export function parseIndonesianAmount(raw: string): number | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/rp\.?/gi, '')
+    .replace(/\s+/g, '');
+
+  if (!cleaned) return null;
+
+  const suffixMatch = cleaned.match(/^([\d.,]+)(ribu|rb|k|juta|jt|miliar|m)$/i);
+  if (suffixMatch) {
+    const numStr = suffixMatch[1];
+    const suffix = suffixMatch[2].toLowerCase();
+    const normalized = numStr.replace(/,/g, '.');
+    const base = Number(normalized);
+    if (!Number.isFinite(base) || base <= 0) return null;
+
+    let multiplier = 1;
+    if (suffix === 'k' || suffix === 'rb' || suffix === 'ribu') {
+      multiplier = 1_000;
+    } else if (suffix === 'jt' || suffix === 'juta') {
+      multiplier = 1_000_000;
+    } else if (suffix === 'm' || suffix === 'miliar') {
+      multiplier = 1_000_000_000;
+    }
+    const result = Math.round(base * multiplier);
+    return Number.isFinite(result) && result > 0 ? result : null;
+  }
+
+  let numericStr = cleaned;
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(numericStr)) {
+    numericStr = numericStr.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(numericStr)) {
+    numericStr = numericStr.replace(/,/g, '');
+  } else if (/^\d+,\d{1,2}$/.test(numericStr)) {
+    numericStr = numericStr.replace(',', '.');
+  } else {
+    numericStr = numericStr.replace(/[.,]/g, '');
+  }
+
+  const value = Number(numericStr);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  return Math.round(value);
 }

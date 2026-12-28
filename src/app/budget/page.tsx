@@ -2,18 +2,24 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Check, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { CycleSwitcher } from '@/components/CycleSwitcher';
 import { CATEGORY_ICON_OPTIONS, CategoryGlyph } from '@/components/Icons';
 import { Modal } from '@/components/Modal';
 import { MoneyText } from '@/components/MoneyText';
 import { useApp } from '@/context/AppContext';
 import { computeDemoMonthlyBudgetProgress } from '@/lib/demo-analytics';
 import {
-  formatMonthYearID,
+  getActiveBudgetCycle,
   getBucketLabel,
   getBudgetStatus,
   getJakartaMonthYear,
 } from '@/lib/format';
-import type { BucketType, MonthlyBudgetProgress } from '@/types/finance';
+import type {
+  BudgetCycleInfo,
+  BudgetCycleStartDay,
+  BucketType,
+  MonthlyBudgetProgress,
+} from '@/types/finance';
 
 const BUCKET_ORDER: Array<{ key: Exclude<BucketType, 'pemasukan'>; title: string; desc: string }> = [
   { key: 'kebutuhan', title: 'Kebutuhan', desc: 'Makan, transportasi, tagihan & belanja wajib' },
@@ -26,15 +32,19 @@ export default function BudgetPage() {
     mode,
     demoState,
     dataRevision,
+    setDemoBudgetCycleStartDay,
     updateDemoBudget,
     addDemoCategory,
     deleteDemoCategory,
+    bumpRevision,
     showToast,
   } = useApp();
 
   const [realItems, setRealItems] = useState<MonthlyBudgetProgress[]>([]);
   const [realMonthYear, setRealMonthYear] = useState<string>(getJakartaMonthYear());
+  const [realCycle, setRealCycle] = useState<BudgetCycleInfo>(() => getActiveBudgetCycle(25));
   const [loading, setLoading] = useState(false);
+  const [switchingCycle, setSwitchingCycle] = useState(false);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftAmount, setDraftAmount] = useState('');
@@ -59,10 +69,13 @@ export default function BudgetPage() {
   const [deleteTarget, setDeleteTarget] = useState<MonthlyBudgetProgress | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const currentMonthYear = getJakartaMonthYear();
+  const demoCycle = useMemo(
+    () => getActiveBudgetCycle(demoState.budgetCycleStartDay ?? 25),
+    [demoState.budgetCycleStartDay]
+  );
   const demoItems = useMemo(
-    () => computeDemoMonthlyBudgetProgress(demoState, currentMonthYear),
-    [demoState, currentMonthYear]
+    () => computeDemoMonthlyBudgetProgress(demoState, demoCycle),
+    [demoState, demoCycle]
   );
 
   const fetchRealBudget = useCallback(async () => {
@@ -75,13 +88,18 @@ export default function BudgetPage() {
         return;
       }
       setRealItems(json.items ?? []);
-      setRealMonthYear(json.monthYear ?? currentMonthYear);
+      if (json.cycle) {
+        setRealCycle(json.cycle as BudgetCycleInfo);
+        setRealMonthYear((json.cycle as BudgetCycleInfo).monthYearKey);
+      } else if (json.monthYear) {
+        setRealMonthYear(json.monthYear);
+      }
     } catch {
       showToast('Koneksi bermasalah.', 'rose');
     } finally {
       setLoading(false);
     }
-  }, [currentMonthYear, showToast]);
+  }, [showToast]);
 
   useEffect(() => {
     if (mode === 'real') {
@@ -90,7 +108,36 @@ export default function BudgetPage() {
   }, [mode, dataRevision, fetchRealBudget]);
 
   const items = mode === 'demo' ? demoItems : realItems;
-  const monthYear = mode === 'demo' ? currentMonthYear : realMonthYear;
+  const activeCycle = mode === 'demo' ? demoCycle : realCycle;
+  const monthYear = mode === 'demo' ? demoCycle.monthYearKey : realMonthYear;
+
+  const handleCycleChange = async (nextStartDay: BudgetCycleStartDay) => {
+    if (mode === 'demo') {
+      setDemoBudgetCycleStartDay(nextStartDay);
+      showToast(`Siklus budget diubah ke tanggal ${nextStartDay} (Demo Mode).`, 'info');
+      return;
+    }
+
+    setSwitchingCycle(true);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ budget_cycle_start_day: nextStartDay }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(json.error ?? 'Gagal mengubah siklus budget.', 'rose');
+        return;
+      }
+      showToast(`Siklus budget diubah ke tanggal ${nextStartDay}.`, 'emerald');
+      bumpRevision();
+    } catch {
+      showToast('Koneksi bermasalah saat mengubah siklus.', 'rose');
+    } finally {
+      setSwitchingCycle(false);
+    }
+  };
 
   const totalBudget = items.reduce((sum, i) => sum + Number(i.budget_limit || 0), 0);
   const totalSpent = items.reduce((sum, i) => sum + Number(i.spent_amount || 0), 0);
@@ -238,18 +285,24 @@ export default function BudgetPage() {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="text-xs font-medium uppercase tracking-wider text-violet-300">
-            Alokasi {formatMonthYearID(monthYear)}
+            Siklus {activeCycle.cycleLabel} • {activeCycle.remainingDays} hari tersisa
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white mt-0.5">
             Budget Bulanan
           </h1>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <CycleSwitcher
+            value={activeCycle.startDay}
+            onChange={(next) => void handleCycleChange(next)}
+            disabled={switchingCycle || loading}
+          />
           {mode === 'real' && (
             <button
               type="button"
               onClick={() => void fetchRealBudget()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#242433] bg-[#15151E] hover:bg-[#1D1D29] px-3 py-2.5 text-xs font-medium text-[#A1A1B5] hover:text-white transition cursor-pointer"
+              aria-label="Muat ulang"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#242433] bg-[#15151E] hover:bg-[#1D1D29] px-3 py-2 text-xs font-medium text-[#A1A1B5] hover:text-white transition cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span className="hidden sm:inline">Muat Ulang</span>
@@ -259,7 +312,7 @@ export default function BudgetPage() {
             id="add-category-btn"
             type="button"
             onClick={() => setAddModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-white transition shadow-lg shadow-violet-950/50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] px-3.5 py-2 text-xs sm:text-sm font-semibold text-white transition shadow-lg shadow-violet-950/50 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Tambah Kategori</span>
