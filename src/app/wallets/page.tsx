@@ -205,7 +205,7 @@ export default function WalletsPage() {
       name: editForm.name.trim() || editingWallet.name,
       purpose: editForm.purpose.trim() || null,
       initial_balance: Number(editForm.initial_balance || 0),
-      credit_limit: isCredit ? Number(editForm.credit_limit || 0) : null,
+      credit_limit: isCredit ? Number(editForm.credit_limit || 0) : 0,
       billing_date:
         isCredit && editForm.billing_date ? Number(editForm.billing_date) : null,
       due_date: isCredit && editForm.due_date ? Number(editForm.due_date) : null,
@@ -252,7 +252,7 @@ export default function WalletsPage() {
       type: newWallet.type,
       purpose: newWallet.purpose.trim() || null,
       initial_balance: Number(newWallet.initial_balance || 0),
-      credit_limit: isCredit ? Number(newWallet.credit_limit || 0) : null,
+      credit_limit: isCredit ? Number(newWallet.credit_limit || 0) : 0,
       billing_date: isCredit && newWallet.billing_date ? Number(newWallet.billing_date) : null,
       due_date: isCredit && newWallet.due_date ? Number(newWallet.due_date) : null,
       icon: null,

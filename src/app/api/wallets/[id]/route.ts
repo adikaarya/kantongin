@@ -32,8 +32,12 @@ export async function PATCH(
       updates.initial_balance = val;
     }
     if ('credit_limit' in body) {
-      if (body.credit_limit === null || body.credit_limit === '') {
-        updates.credit_limit = null;
+      if (
+        body.credit_limit === null ||
+        body.credit_limit === undefined ||
+        body.credit_limit === ''
+      ) {
+        updates.credit_limit = 0;
       } else {
         const val = Number(body.credit_limit);
         if (!Number.isFinite(val) || val < 0) {

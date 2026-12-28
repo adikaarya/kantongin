@@ -3,6 +3,28 @@ import { GoogleGenAI, Type } from '@google/genai';
 import type { BucketType, Category, TransactionType, Wallet } from '@/types/finance';
 import { getJakartaDateString, isLiquidWalletType } from './format';
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === 'object') {
+    const obj = err as Record<string, unknown>;
+    if (obj.status === 503 || obj.statusCode === 503 || obj.code === 503) {
+      return true;
+    }
+    if (typeof obj.status === 'string' && obj.status.toUpperCase() === 'UNAVAILABLE') {
+      return true;
+    }
+    if (typeof obj.code === 'string' && obj.code.toUpperCase() === 'UNAVAILABLE') {
+      return true;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b503\b|UNAVAILABLE|high demand|overloaded/i.test(msg);
+}
+
 export type TelegramIntent =
   | 'log_transaction'
   | 'revise_pending'
@@ -619,74 +641,97 @@ Aturan konversi angka Indonesia:
 Pesan pengguna:
 "${text}"`;
 
-  const response = await ai.models.generateContent({
-    model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-    contents: prompt,
-    config: {
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          intent: {
-            type: Type.STRING,
-            enum: [
-              'log_transaction',
-              'revise_pending',
-              'update_budget',
-              'create_category',
-              'delete_category',
-              'delete_transaction',
-              'reconcile_wallet',
-              'create_installment',
-            ],
-          },
-          title: { type: Type.STRING, nullable: true },
-          amount: { type: Type.NUMBER, nullable: true },
-          transaction_type: {
-            type: Type.STRING,
-            enum: ['expense', 'income', 'transfer'],
-            nullable: true,
-          },
-          wallet_name: { type: Type.STRING, nullable: true },
-          destination_wallet_name: { type: Type.STRING, nullable: true },
-          category_name: { type: Type.STRING, nullable: true },
-          transaction_date: { type: Type.STRING, nullable: true },
-          ai_note: { type: Type.STRING, nullable: true },
-          budget_limit: { type: Type.NUMBER, nullable: true },
-          bucket: {
-            type: Type.STRING,
-            enum: ['kebutuhan', 'keinginan', 'tabungan'],
-            nullable: true,
-          },
-          icon: { type: Type.STRING, nullable: true },
-          target_balance: { type: Type.NUMBER, nullable: true },
-          matched_transaction_id: { type: Type.STRING, nullable: true },
-          transaction_query: { type: Type.STRING, nullable: true },
-          delete_latest: { type: Type.BOOLEAN, nullable: true },
-          total_amount: { type: Type.NUMBER, nullable: true },
-          monthly_amount: { type: Type.NUMBER, nullable: true },
-          total_months: { type: Type.NUMBER, nullable: true },
-          paid_months: { type: Type.NUMBER, nullable: true },
-          due_day: { type: Type.NUMBER, nullable: true },
-          notes: { type: Type.STRING, nullable: true },
-          ambiguity: {
+  const MAX_RETRIES = 2;
+  const RETRY_DELAY_MS = 1000;
+
+  let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      response = await ai.models.generateContent({
+        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
             type: Type.OBJECT,
-            nullable: true,
             properties: {
-              is_ambiguous: { type: Type.BOOLEAN },
-              field: { type: Type.STRING, enum: ['wallet', 'destination_wallet'] },
-              question: { type: Type.STRING },
-              options: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
+              intent: {
+                type: Type.STRING,
+                enum: [
+                  'log_transaction',
+                  'revise_pending',
+                  'update_budget',
+                  'create_category',
+                  'delete_category',
+                  'delete_transaction',
+                  'reconcile_wallet',
+                  'create_installment',
+                ],
+              },
+              title: { type: Type.STRING, nullable: true },
+              amount: { type: Type.NUMBER, nullable: true },
+              transaction_type: {
+                type: Type.STRING,
+                enum: ['expense', 'income', 'transfer'],
+                nullable: true,
+              },
+              wallet_name: { type: Type.STRING, nullable: true },
+              destination_wallet_name: { type: Type.STRING, nullable: true },
+              category_name: { type: Type.STRING, nullable: true },
+              transaction_date: { type: Type.STRING, nullable: true },
+              ai_note: { type: Type.STRING, nullable: true },
+              budget_limit: { type: Type.NUMBER, nullable: true },
+              bucket: {
+                type: Type.STRING,
+                enum: ['kebutuhan', 'keinginan', 'tabungan'],
+                nullable: true,
+              },
+              icon: { type: Type.STRING, nullable: true },
+              target_balance: { type: Type.NUMBER, nullable: true },
+              matched_transaction_id: { type: Type.STRING, nullable: true },
+              transaction_query: { type: Type.STRING, nullable: true },
+              delete_latest: { type: Type.BOOLEAN, nullable: true },
+              total_amount: { type: Type.NUMBER, nullable: true },
+              monthly_amount: { type: Type.NUMBER, nullable: true },
+              total_months: { type: Type.NUMBER, nullable: true },
+              paid_months: { type: Type.NUMBER, nullable: true },
+              due_day: { type: Type.NUMBER, nullable: true },
+              notes: { type: Type.STRING, nullable: true },
+              ambiguity: {
+                type: Type.OBJECT,
+                nullable: true,
+                properties: {
+                  is_ambiguous: { type: Type.BOOLEAN },
+                  field: { type: Type.STRING, enum: ['wallet', 'destination_wallet'] },
+                  question: { type: Type.STRING },
+                  options: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                },
               },
             },
+            required: ['intent'],
           },
         },
-        required: ['intent'],
-      },
-    },
-  });
+      });
+      break;
+    } catch (err) {
+      const canRetry = attempt < MAX_RETRIES && isTransientGeminiError(err);
+      if (!canRetry) {
+        throw err;
+      }
+      console.warn(
+        `Gemini API transient error (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying in ${RETRY_DELAY_MS}ms:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      await sleep(RETRY_DELAY_MS);
+    }
+  }
+
+  if (!response) {
+    throw new Error('Respons AI kosong saat memproses pesan.');
+  }
 
   const rawText = response.text?.trim();
   if (!rawText) {

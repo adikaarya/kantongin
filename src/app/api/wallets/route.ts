@@ -65,7 +65,8 @@ export async function POST(request: Request) {
 
     const isCredit = type === 'credit_card' || type === 'paylater';
     const initial_balance = Number(body.initial_balance ?? 0);
-    const credit_limit = isCredit ? Number(body.credit_limit ?? 0) : null;
+    const rawLimit = isCredit ? Number(body.credit_limit ?? 0) : 0;
+    const credit_limit = Number.isFinite(rawLimit) && rawLimit >= 0 ? rawLimit : 0;
     const rawBilling = body.billing_date !== null && body.billing_date !== undefined && body.billing_date !== ''
       ? Number(body.billing_date)
       : null;
