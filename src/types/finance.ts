@@ -132,3 +132,17 @@ export interface DemoState {
   transactions: Transaction[];
   subscriptions: RecurringSubscription[];
 }
+
+export type BotActionType =
+  | 'update_budget'
+  | 'create_category'
+  | 'delete_category'
+  | 'delete_transaction'
+  | 'reconcile_wallet';
+
+export interface BotPendingAction {
+  id: string;
+  action_type: BotActionType;
+  payload: Record<string, unknown>;
+  status: 'pending' | 'confirmed' | 'cancelled';
+}

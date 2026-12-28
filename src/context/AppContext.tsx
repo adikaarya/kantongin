@@ -2,8 +2,10 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { createInitialDemoState } from '@/lib/demo-data';
+import { getJakartaMonthYear } from '@/lib/format';
 import type {
   BillingCycle,
+  BucketType,
   DemoState,
   TransactionStatus,
   TransactionType,
@@ -75,6 +77,13 @@ interface AppContextValue {
   toggleDemoSubscription: (id: string, is_active: boolean) => void;
   deleteDemoSubscription: (id: string) => void;
   updateDemoBudget: (category_id: string, month_year: string, limit_amount: number) => void;
+  addDemoCategory: (payload: {
+    name: string;
+    bucket: BucketType;
+    icon: string | null;
+    default_budget: number;
+  }) => void;
+  deleteDemoCategory: (id: string) => void;
   // Lightweight toast notification
   toast: { message: string; tone: 'emerald' | 'rose' | 'info' } | null;
   showToast: (message: string, tone?: 'emerald' | 'rose' | 'info') => void;
@@ -436,6 +445,61 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [demoState, persistDemo]
   );
 
+  const addDemoCategory = useCallback(
+    (payload: {
+      name: string;
+      bucket: BucketType;
+      icon: string | null;
+      default_budget: number;
+    }) => {
+      const id = makeId('c-demo');
+      const defaultBudget = Math.max(0, Math.round(payload.default_budget));
+      const newCategory = {
+        id,
+        name: payload.name.trim(),
+        bucket: payload.bucket,
+        icon: payload.icon?.trim() || 'tag',
+        default_budget: defaultBudget,
+      };
+      const monthYear = getJakartaMonthYear();
+      const monthlyBudgets =
+        payload.bucket === 'pemasukan'
+          ? demoState.monthlyBudgets
+          : [
+              ...demoState.monthlyBudgets,
+              {
+                id: makeId('mb-demo'),
+                category_id: id,
+                month_year: monthYear,
+                limit_amount: defaultBudget,
+              },
+            ];
+      persistDemo({
+        ...demoState,
+        categories: [...demoState.categories, newCategory],
+        monthlyBudgets,
+      });
+    },
+    [demoState, persistDemo]
+  );
+
+  const deleteDemoCategory = useCallback(
+    (id: string) => {
+      persistDemo({
+        ...demoState,
+        categories: demoState.categories.filter((c) => c.id !== id),
+        monthlyBudgets: demoState.monthlyBudgets.filter((mb) => mb.category_id !== id),
+        transactions: demoState.transactions.map((tx) =>
+          tx.category_id === id ? { ...tx, category_id: null } : tx
+        ),
+        subscriptions: demoState.subscriptions.map((sub) =>
+          sub.category_id === id ? { ...sub, category_id: null } : sub
+        ),
+      });
+    },
+    [demoState, persistDemo]
+  );
+
   return (
     <AppContext.Provider
       value={{
@@ -464,6 +528,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toggleDemoSubscription,
         deleteDemoSubscription,
         updateDemoBudget,
+        addDemoCategory,
+        deleteDemoCategory,
         toast,
         showToast,
       }}
