@@ -9,8 +9,14 @@ export interface TelegramReplyMarkup {
   inline_keyboard: TelegramInlineButton[][];
 }
 
+export interface TelegramForceReply {
+  force_reply: true;
+  selective?: boolean;
+  input_field_placeholder?: string;
+}
+
 interface TelegramSendOptions {
-  reply_markup?: TelegramReplyMarkup;
+  reply_markup?: TelegramReplyMarkup | TelegramForceReply;
   disable_web_page_preview?: boolean;
 }
 
