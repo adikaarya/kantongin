@@ -1,14 +1,15 @@
 import { NextResponse } from 'next/server';
 import { safeEqual } from '@/lib/auth';
 import {
+  formatDateID,
   formatIDR,
   getCreditUsage,
-  getDaysUntilDueDay,
+  getDaysUntilNextDue,
   getJakartaDateString,
   isLiquidWalletType,
 } from '@/lib/format';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
-import { escapeHtml, sendTelegramMessage } from '@/lib/telegram';
+import { escapeHtml, sendTelegramMessage, type TelegramInlineButton } from '@/lib/telegram';
 import type { Installment, WalletBalance } from '@/types/finance';
 
 export const dynamic = 'force-dynamic';
@@ -18,6 +19,12 @@ const REMINDER_DAYS = new Set([0, 1, 3]);
 function formatDueBadge(daysLeft: number): string {
   if (daysLeft === 0) return 'H-0 (HARI INI)';
   return `H-${daysLeft}`;
+}
+
+function shortenLabel(input: string, maxLen = 18): string {
+  const clean = input.trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
 }
 
 export async function GET(request: Request) {
@@ -56,28 +63,31 @@ export async function GET(request: Request) {
       (w) => isLiquidWalletType(w.type) && Number(w.current_balance ?? 0) < 0
     );
 
-    // Check 2: Unpaid CC/PayLater bills with due_date H-3, H-1, or H-0
+    // Check 2: Unpaid CC/PayLater bills with next_due_date (or fallback due_date) in H-3, H-1, H-0
     const dueCreditBills = wallets
       .filter(
         (w) =>
           (w.type === 'credit_card' || w.type === 'paylater') &&
           Number(w.current_balance ?? 0) < 0 &&
-          w.due_date !== null &&
-          w.due_date !== undefined
+          (Boolean(w.next_due_date) || (w.due_date !== null && w.due_date !== undefined))
       )
       .map((w) => ({
         wallet: w,
-        daysLeft: getDaysUntilDueDay(Number(w.due_date), today),
+        daysLeft: getDaysUntilNextDue(w.next_due_date, w.due_date, today),
       }))
-      .filter((item) => REMINDER_DAYS.has(item.daysLeft));
+      .filter((item): item is { wallet: WalletBalance; daysLeft: number } =>
+        item.daysLeft !== null && REMINDER_DAYS.has(item.daysLeft)
+      );
 
-    // Check 3: Active installments with due_day H-3, H-1, or H-0
+    // Check 3: Active installments with next_due_date (or fallback due_day) in H-3, H-1, H-0
     const dueInstallments = activeInstallments
       .map((inst) => ({
         inst,
-        daysLeft: getDaysUntilDueDay(Number(inst.due_day), today),
+        daysLeft: getDaysUntilNextDue(inst.next_due_date, inst.due_day, today),
       }))
-      .filter((item) => REMINDER_DAYS.has(item.daysLeft));
+      .filter((item): item is { inst: Installment; daysLeft: number } =>
+        item.daysLeft !== null && REMINDER_DAYS.has(item.daysLeft)
+      );
 
     const counts = {
       negative_wallets: negativeLiquid.length,
@@ -102,6 +112,7 @@ export async function GET(request: Request) {
     }
 
     const sections: string[] = [`<b>🔔 Pengingat Harian Kantongin (${today})</b>`];
+    const keyboard: TelegramInlineButton[][] = [];
 
     if (negativeLiquid.length > 0) {
       sections.push('', '<b>🚨 [PRIORITAS 1] Saldo Negatif Dompet Kas</b>');
@@ -117,9 +128,18 @@ export async function GET(request: Request) {
       sections.push('', '<b>💳 Pengingat Tagihan CC / PayLater</b>');
       for (const { wallet, daysLeft } of dueCreditBills) {
         const { used } = getCreditUsage(wallet);
+        const dueLabel = wallet.next_due_date
+          ? formatDateID(wallet.next_due_date)
+          : `tgl ${wallet.due_date}`;
         sections.push(
-          `• <b>${escapeHtml(wallet.name)}</b> — ${formatIDR(used)} • jatuh tempo tgl ${wallet.due_date} (<b>${formatDueBadge(daysLeft)}</b>)`
+          `• <b>${escapeHtml(wallet.name)}</b> — ${formatIDR(used)} • jatuh tempo ${escapeHtml(dueLabel)} (<b>${formatDueBadge(daysLeft)}</b>)`
         );
+        keyboard.push([
+          {
+            text: `✅ Sudah Bayar: ${shortenLabel(wallet.name, 18)} (Geser Bulan Depan)`,
+            callback_data: `snooze_w:${wallet.id.slice(0, 8)}`,
+          },
+        ]);
       }
     }
 
@@ -127,13 +147,26 @@ export async function GET(request: Request) {
       sections.push('', '<b>📆 Pengingat Cicilan Aktif</b>');
       for (const { inst, daysLeft } of dueInstallments) {
         const wName = walletMap.get(inst.wallet_id) ?? 'Dompet';
+        const dueLabel = inst.next_due_date
+          ? formatDateID(inst.next_due_date)
+          : `tgl ${inst.due_day}`;
         sections.push(
-          `• <b>${escapeHtml(inst.name)}</b> (${escapeHtml(wName)}) — ${formatIDR(Number(inst.monthly_amount))} • cicilan ${inst.paid_months}/${inst.total_months} • tgl ${inst.due_day} (<b>${formatDueBadge(daysLeft)}</b>)`
+          `• <b>${escapeHtml(inst.name)}</b> (${escapeHtml(wName)}) — ${formatIDR(Number(inst.monthly_amount))} • cicilan ${inst.paid_months}/${inst.total_months} • ${escapeHtml(dueLabel)} (<b>${formatDueBadge(daysLeft)}</b>)`
         );
+        keyboard.push([
+          {
+            text: `✅ Sudah Bayar: ${shortenLabel(inst.name, 18)} (Geser Bulan Depan)`,
+            callback_data: `snooze_i:${inst.id.slice(0, 8)}`,
+          },
+        ]);
       }
     }
 
-    await sendTelegramMessage(chatId, sections.join('\n'));
+    await sendTelegramMessage(
+      chatId,
+      sections.join('\n'),
+      keyboard.length > 0 ? { reply_markup: { inline_keyboard: keyboard } } : undefined
+    );
     return NextResponse.json({ ok: true, sent: true, counts });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Gagal menjalankan cron daily-alerts.';

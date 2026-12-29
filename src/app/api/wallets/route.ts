@@ -83,23 +83,39 @@ export async function POST(request: Request) {
         ? Math.min(31, Math.max(1, Math.round(rawDue)))
         : null;
 
+    const rawNextDue =
+      typeof body.next_due_date === 'string' && body.next_due_date.trim()
+        ? body.next_due_date.trim()
+        : null;
+    if (isCredit && rawNextDue && !/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(rawNextDue)) {
+      return NextResponse.json(
+        { error: 'next_due_date harus berformat YYYY-MM-DD.' },
+        { status: 400 }
+      );
+    }
+
     if (!Number.isFinite(initial_balance)) {
       return NextResponse.json({ error: 'Saldo awal harus berupa angka.' }, { status: 400 });
     }
 
     const supabase = getSupabaseAdmin();
+    const insertPayload: Record<string, unknown> = {
+      name,
+      type,
+      purpose: typeof body.purpose === 'string' && body.purpose.trim() ? body.purpose.trim() : null,
+      initial_balance,
+      credit_limit,
+      billing_date,
+      due_date,
+      icon: typeof body.icon === 'string' && body.icon.trim() ? body.icon.trim() : null,
+    };
+    if (isCredit && rawNextDue) {
+      insertPayload.next_due_date = rawNextDue;
+    }
+
     const { data, error } = await supabase
       .from('wallets')
-      .insert({
-        name,
-        type,
-        purpose: typeof body.purpose === 'string' && body.purpose.trim() ? body.purpose.trim() : null,
-        initial_balance,
-        credit_limit,
-        billing_date,
-        due_date,
-        icon: typeof body.icon === 'string' && body.icon.trim() ? body.icon.trim() : null,
-      })
+      .insert(insertPayload)
       .select('*')
       .single();
 

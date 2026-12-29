@@ -2,7 +2,12 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { createInitialDemoState } from '@/lib/demo-data';
-import { getActiveBudgetCycle, getJakartaDateString, getJakartaMonthYear } from '@/lib/format';
+import {
+  advanceDateByOneMonth,
+  getActiveBudgetCycle,
+  getJakartaDateString,
+  getJakartaMonthYear,
+} from '@/lib/format';
 import type {
   BillingCycle,
   BudgetCycleStartDay,
@@ -70,6 +75,7 @@ interface AppContextValue {
       credit_limit?: number | null;
       billing_date?: number | null;
       due_date?: number | null;
+      next_due_date?: string | null;
     }
   ) => void;
   addDemoWallet: (payload: {
@@ -80,6 +86,7 @@ interface AppContextValue {
     credit_limit: number | null;
     billing_date: number | null;
     due_date: number | null;
+    next_due_date?: string | null;
     icon: string | null;
   }) => void;
   deleteDemoWallet: (id: string) => void;
@@ -101,8 +108,23 @@ interface AppContextValue {
     total_months: number;
     paid_months: number;
     due_day: number;
+    next_due_date?: string | null;
     notes: string | null;
   }) => void;
+  updateDemoInstallment: (
+    id: string,
+    updates: {
+      name?: string;
+      wallet_id?: string;
+      total_amount?: number;
+      monthly_amount?: number;
+      total_months?: number;
+      paid_months?: number;
+      due_day?: number;
+      next_due_date?: string | null;
+      notes?: string | null;
+    }
+  ) => void;
   payDemoInstallmentMonth: (
     id: string,
     opts: { logTransfer: boolean; sourceWalletId?: string }
@@ -161,12 +183,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (parsed && Array.isArray(parsed.wallets) && Array.isArray(parsed.transactions)) {
           const fallback = createInitialDemoState();
           const defaultDueMap = new Map(fallback.wallets.map((w) => [w.id, w.due_date ?? null]));
+          const defaultNextDueMap = new Map(
+            fallback.wallets.map((w) => [w.id, w.next_due_date ?? null])
+          );
+          const defaultInstNextDueMap = new Map(
+            fallback.installments.map((i) => [i.id, i.next_due_date ?? null])
+          );
           setDemoState({
             budgetCycleStartDay: parsed.budgetCycleStartDay === 1 ? 1 : 25,
             wallets: parsed.wallets.map((w) => ({
               ...w,
               due_date:
                 w.due_date !== undefined ? w.due_date : (defaultDueMap.get(w.id) ?? null),
+              next_due_date:
+                w.next_due_date !== undefined
+                  ? w.next_due_date
+                  : (defaultNextDueMap.get(w.id) ?? null),
             })),
             categories: Array.isArray(parsed.categories) ? parsed.categories : fallback.categories,
             monthlyBudgets: Array.isArray(parsed.monthlyBudgets)
@@ -177,7 +209,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               ? parsed.subscriptions
               : fallback.subscriptions,
             installments: Array.isArray(parsed.installments)
-              ? parsed.installments
+              ? parsed.installments.map((i) => ({
+                  ...i,
+                  next_due_date:
+                    i.next_due_date !== undefined
+                      ? i.next_due_date
+                      : (defaultInstNextDueMap.get(i.id) ?? null),
+                }))
               : fallback.installments,
           });
         }
@@ -459,6 +497,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         credit_limit?: number | null;
         billing_date?: number | null;
         due_date?: number | null;
+        next_due_date?: string | null;
       }
     ) => {
       persistDemo({
@@ -478,6 +517,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       credit_limit: number | null;
       billing_date: number | null;
       due_date: number | null;
+      next_due_date?: string | null;
       icon: string | null;
     }) => {
       persistDemo({
@@ -552,6 +592,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       total_months: number;
       paid_months: number;
       due_day: number;
+      next_due_date?: string | null;
       notes: string | null;
     }) => {
       const totalMonths = Math.max(1, Math.round(payload.total_months));
@@ -565,12 +606,68 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         total_months: totalMonths,
         paid_months: paidMonths,
         due_day: Math.min(31, Math.max(1, Math.round(payload.due_day))),
+        next_due_date: payload.next_due_date ?? null,
         status: paidMonths >= totalMonths ? 'paid_off' : 'active',
         notes: payload.notes?.trim() || null,
       };
       persistDemo({
         ...demoState,
         installments: [...demoState.installments, newItem].sort((a, b) => a.due_day - b.due_day),
+      });
+    },
+    [demoState, persistDemo]
+  );
+
+  const updateDemoInstallment = useCallback(
+    (
+      id: string,
+      updates: {
+        name?: string;
+        wallet_id?: string;
+        total_amount?: number;
+        monthly_amount?: number;
+        total_months?: number;
+        paid_months?: number;
+        due_day?: number;
+        next_due_date?: string | null;
+        notes?: string | null;
+      }
+    ) => {
+      persistDemo({
+        ...demoState,
+        installments: demoState.installments
+          .map((i) => {
+            if (i.id !== id) return i;
+            const totalMonths = Math.max(1, Math.round(updates.total_months ?? i.total_months));
+            const paidMonths = Math.min(
+              totalMonths,
+              Math.max(0, Math.round(updates.paid_months ?? i.paid_months))
+            );
+            return {
+              ...i,
+              ...updates,
+              name: updates.name !== undefined ? updates.name.trim() : i.name,
+              total_amount:
+                updates.total_amount !== undefined
+                  ? Math.round(updates.total_amount)
+                  : i.total_amount,
+              monthly_amount:
+                updates.monthly_amount !== undefined
+                  ? Math.round(updates.monthly_amount)
+                  : i.monthly_amount,
+              total_months: totalMonths,
+              paid_months: paidMonths,
+              due_day:
+                updates.due_day !== undefined
+                  ? Math.min(31, Math.max(1, Math.round(updates.due_day)))
+                  : i.due_day,
+              next_due_date:
+                updates.next_due_date !== undefined ? updates.next_due_date : (i.next_due_date ?? null),
+              notes: updates.notes !== undefined ? (updates.notes?.trim() || null) : i.notes,
+              status: paidMonths >= totalMonths ? ('paid_off' as const) : ('active' as const),
+            };
+          })
+          .sort((a, b) => a.due_day - b.due_day),
       });
     },
     [demoState, persistDemo]
@@ -591,6 +688,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               ...i,
               paid_months: nextPaid,
               status: paidOff ? ('paid_off' as const) : ('active' as const),
+              next_due_date: paidOff
+                ? null
+                : advanceDateByOneMonth(i.next_due_date, i.due_day),
             }
           : i
       );
@@ -762,6 +862,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toggleDemoSubscription,
         deleteDemoSubscription,
         addDemoInstallment,
+        updateDemoInstallment,
         payDemoInstallmentMonth,
         deleteDemoInstallment,
         updateDemoBudget,

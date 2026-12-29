@@ -68,6 +68,21 @@ export async function PATCH(
         updates.due_date = val;
       }
     }
+    if ('next_due_date' in body) {
+      if (body.next_due_date === null || body.next_due_date === undefined || body.next_due_date === '') {
+        updates.next_due_date = null;
+      } else if (
+        typeof body.next_due_date === 'string' &&
+        /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(body.next_due_date.trim())
+      ) {
+        updates.next_due_date = body.next_due_date.trim();
+      } else {
+        return NextResponse.json(
+          { error: 'Tanggal pengingat berikutnya harus berformat YYYY-MM-DD.' },
+          { status: 400 }
+        );
+      }
+    }
     if ('icon' in body && typeof body.icon === 'string') {
       updates.icon = body.icon.trim() || null;
     }

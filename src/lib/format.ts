@@ -253,6 +253,70 @@ export function getDaysUntilDueDay(dueDay: number, todayDateStr?: string): numbe
   return Math.max(0, Math.round((dueMs - todayMs) / 86_400_000));
 }
 
+const ISO_DATE_SIMPLE_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
+/**
+ * Signed integer number of days from today (Asia/Jakarta) to targetDateStr (YYYY-MM-DD).
+ * Negative if overdue, 0 if today, positive if in the future.
+ */
+export function getDaysUntilDate(targetDateStr: string, todayDateStr?: string): number {
+  const todayStr = todayDateStr ?? getJakartaDateString();
+  const [ty, tm, td] = todayStr.split('-').map(Number);
+  const [dy, dm, dd] = targetDateStr.split('-').map(Number);
+  const todayMs = Date.UTC(ty, tm - 1, td);
+  const targetMs = Date.UTC(dy, dm - 1, dd);
+  return Math.round((targetMs - todayMs) / 86_400_000);
+}
+
+/**
+ * Returns days until next_due_date if set (YYYY-MM-DD), otherwise falls back
+ * to recurring due_date / due_day (1..31). Returns null if neither is available.
+ */
+export function getDaysUntilNextDue(
+  nextDueDate: string | null | undefined,
+  fallbackDueDay: number | null | undefined,
+  todayDateStr?: string
+): number | null {
+  if (typeof nextDueDate === 'string' && ISO_DATE_SIMPLE_RE.test(nextDueDate)) {
+    return getDaysUntilDate(nextDueDate, todayDateStr);
+  }
+  if (fallbackDueDay !== null && fallbackDueDay !== undefined && Number.isFinite(Number(fallbackDueDay))) {
+    return getDaysUntilDueDay(Number(fallbackDueDay), todayDateStr);
+  }
+  return null;
+}
+
+/**
+ * Advances a date string by +1 month, clamping the day to the target month's last day.
+ * Falls back to the next occurrence of fallbackDueDay + 1 month, or today + 1 month.
+ */
+export function advanceDateByOneMonth(
+  baseDateStr: string | null | undefined,
+  fallbackDueDay?: number | null,
+  todayDateStr?: string
+): string {
+  const todayStr = todayDateStr ?? getJakartaDateString();
+  let anchorDate = todayStr;
+
+  if (typeof baseDateStr === 'string' && ISO_DATE_SIMPLE_RE.test(baseDateStr)) {
+    anchorDate = baseDateStr;
+  } else if (
+    fallbackDueDay !== null &&
+    fallbackDueDay !== undefined &&
+    Number.isFinite(Number(fallbackDueDay))
+  ) {
+    const daysAhead = getDaysUntilDueDay(Number(fallbackDueDay), todayStr);
+    anchorDate = shiftJakartaDate(daysAhead, todayStr);
+  }
+
+  const [y, m, d] = anchorDate.split('-').map(Number);
+  const nextY = m === 12 ? y + 1 : y;
+  const nextM = m === 12 ? 1 : m + 1;
+  const maxDayNextMonth = new Date(Date.UTC(nextY, nextM, 0)).getUTCDate();
+  const clampedDay = Math.min(d, maxDayNextMonth);
+  return `${nextY}-${pad2(nextM)}-${pad2(clampedDay)}`;
+}
+
 /**
  * Deterministic Indonesian amount parser supporting:
  * 25000, 25.000, 25,000, Rp 25.000, 25k, 25rb, 25ribu, 25,5k, 1,2jt, 1.2jt, 1,2 juta, 1m

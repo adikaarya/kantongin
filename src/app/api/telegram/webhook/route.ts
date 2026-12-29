@@ -2,17 +2,21 @@ import { NextResponse } from 'next/server';
 import { safeEqual } from '@/lib/auth';
 import { buildBucketSummaries } from '@/lib/dashboard-helpers';
 import {
+  advanceDateByOneMonth,
+  formatDateID,
   formatIDR,
   getActiveBudgetCycle,
   getBucketLabel,
   getCreditUsage,
   getDaysUntilDueDay,
+  getDaysUntilNextDue,
   getJakartaDateString,
   isLiquidWalletType,
   parseIndonesianAmount,
   shiftJakartaDate,
 } from '@/lib/format';
 import {
+  downgradeInvalidTransferToExpense,
   isAmbiguousShopeeText,
   matchCategoryExactOrPartial,
   matchWalletByName,
@@ -84,6 +88,7 @@ interface TelegramMessage {
     text?: string;
     caption?: string;
   };
+  reply_markup?: TelegramReplyMarkup;
 }
 
 interface TelegramCallbackQuery {
@@ -1205,6 +1210,104 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
+      // 2m. Snooze reminder for wallet (snooze_w) or installment (snooze_i) by +1 month
+      if (action === 'snooze_w' || action === 'snooze_i') {
+        const prefix = targetId.trim().toLowerCase();
+        if (!prefix) {
+          await answerCallbackQuery(cb.id, 'ID pengingat tidak valid.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const remainingKeyboard: TelegramReplyMarkup = {
+          inline_keyboard: (cb.message?.reply_markup?.inline_keyboard ?? [])
+            .map((row) => row.filter((btn) => btn.callback_data !== cb.data))
+            .filter((row) => row.length > 0),
+        };
+
+        if (action === 'snooze_w') {
+          const { data: walletsData, error: wErr } = await supabase
+            .from('wallets')
+            .select('id, name, due_date, next_due_date');
+          if (wErr) {
+            await answerCallbackQuery(cb.id, 'Gagal memuat data dompet.');
+            return NextResponse.json({ ok: true });
+          }
+
+          const wallet = (
+            (walletsData ?? []) as Array<{
+              id: string;
+              name: string;
+              due_date: number | null;
+              next_due_date?: string | null;
+            }>
+          ).find((w) => w.id.toLowerCase().startsWith(prefix));
+
+          if (!wallet) {
+            await answerCallbackQuery(cb.id, 'Dompet tidak ditemukan.');
+            return NextResponse.json({ ok: true });
+          }
+
+          const nextDueDate = advanceDateByOneMonth(wallet.next_due_date, wallet.due_date);
+          const { error: updErr } = await supabase
+            .from('wallets')
+            .update({ next_due_date: nextDueDate })
+            .eq('id', wallet.id);
+
+          if (updErr) {
+            await answerCallbackQuery(cb.id, `Gagal menggeser pengingat: ${updErr.message.slice(0, 60)}`);
+            return NextResponse.json({ ok: true });
+          }
+
+          await answerCallbackQuery(cb.id, `Digeser ke ${nextDueDate}`);
+          await editIfPossible(
+            `${originalText}\n\n✅ Pengingat <b>${escapeHtml(wallet.name)}</b> digeser ke <b>${nextDueDate}</b>`,
+            remainingKeyboard
+          );
+          return NextResponse.json({ ok: true });
+        }
+
+        // snooze_i
+        const { data: instData, error: iErr } = await supabase
+          .from('installments')
+          .select('id, name, due_day, next_due_date');
+        if (iErr) {
+          await answerCallbackQuery(cb.id, 'Gagal memuat data cicilan.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const inst = (
+          (instData ?? []) as Array<{
+            id: string;
+            name: string;
+            due_day: number;
+            next_due_date?: string | null;
+          }>
+        ).find((item) => item.id.toLowerCase().startsWith(prefix));
+
+        if (!inst) {
+          await answerCallbackQuery(cb.id, 'Cicilan tidak ditemukan.');
+          return NextResponse.json({ ok: true });
+        }
+
+        const nextDueDate = advanceDateByOneMonth(inst.next_due_date, inst.due_day);
+        const { error: updErr } = await supabase
+          .from('installments')
+          .update({ next_due_date: nextDueDate })
+          .eq('id', inst.id);
+
+        if (updErr) {
+          await answerCallbackQuery(cb.id, `Gagal menggeser pengingat: ${updErr.message.slice(0, 60)}`);
+          return NextResponse.json({ ok: true });
+        }
+
+        await answerCallbackQuery(cb.id, `Digeser ke ${nextDueDate}`);
+        await editIfPossible(
+          `${originalText}\n\n✅ Pengingat <b>${escapeHtml(inst.name)}</b> digeser ke <b>${nextDueDate}</b>`,
+          remainingKeyboard
+        );
+        return NextResponse.json({ ok: true });
+      }
+
       // 2f. Resolve ambiguity inline button
       if (action === 'amb') {
         const optionIdx = Number(extra);
@@ -1676,26 +1779,23 @@ export async function POST(request: Request) {
         categories,
       });
 
-      const parsed = result.transaction;
-
       if (result.ambiguity && result.ambiguity.is_ambiguous) {
         await sendAmbiguityPrompt({
           supabase,
           chatId,
           ambiguity: result.ambiguity,
-          draft: parsed,
+          draft: result.transaction,
           rawInput,
         });
         return NextResponse.json({ ok: true });
       }
 
-      if (parsed.type === 'transfer' && !parsed.destination_wallet_id) {
-        await sendTelegramMessage(
-          chatId,
-          '⚠️ Sepertinya ini bukti transfer/pembayaran tagihan, tapi dompet tujuan belum terbaca. Kirim ulang dengan caption lebih jelas, misalnya: <code>bayar tagihan spaylater dari bca</code>'
-        );
-        return NextResponse.json({ ok: true });
-      }
+      const parsed =
+        result.transaction.type === 'transfer' &&
+        (!result.transaction.destination_wallet_id ||
+          result.transaction.destination_wallet_id === result.transaction.wallet_id)
+          ? downgradeInvalidTransferToExpense(result.transaction, categories)
+          : result.transaction;
 
       const { data: inserted, error: insertError } = await supabase
         .from('transactions')
@@ -2009,9 +2109,22 @@ export async function POST(request: Request) {
         for (const w of creditWallets) {
           const { used } = getCreditUsage(w);
           const hasUnpaid = Number(w.current_balance ?? 0) < 0;
-          const dueText = w.due_date
-            ? ` • JT tgl ${w.due_date} (${formatDueHint(w.due_date, today)})`
-            : '';
+          const daysLeft = getDaysUntilNextDue(w.next_due_date, w.due_date, today);
+          const hint =
+            daysLeft === null
+              ? ''
+              : daysLeft < 0
+                ? `terlewat ${Math.abs(daysLeft)} hari`
+                : daysLeft === 0
+                  ? 'hari ini'
+                  : daysLeft <= 3
+                    ? `H-${daysLeft}`
+                    : `${daysLeft} hari lagi`;
+          const dueText = w.next_due_date
+            ? ` • JT ${formatDateID(w.next_due_date)}${hint ? ` (${hint})` : ''}`
+            : w.due_date
+              ? ` • JT tgl ${w.due_date} (${formatDueHint(w.due_date, today)})`
+              : '';
           if (hasUnpaid) {
             lines.push(`• <b>${escapeHtml(w.name)}</b>: ${formatIDR(used)}${dueText}`);
           } else {
@@ -2031,9 +2144,23 @@ export async function POST(request: Request) {
           totalMonthly += monthly;
           const remMonths = Math.max(0, inst.total_months - inst.paid_months);
           const remAmount = Math.max(0, Math.round(Number(inst.total_amount) - inst.paid_months * monthly));
+          const daysLeft = getDaysUntilNextDue(inst.next_due_date, inst.due_day, today);
+          const hint =
+            daysLeft === null
+              ? ''
+              : daysLeft < 0
+                ? `terlewat ${Math.abs(daysLeft)} hari`
+                : daysLeft === 0
+                  ? 'hari ini'
+                  : daysLeft <= 3
+                    ? `H-${daysLeft}`
+                    : `${daysLeft} hari lagi`;
+          const dueLabel = inst.next_due_date
+            ? `JT ${formatDateID(inst.next_due_date)}${hint ? ` (${hint})` : ''}`
+            : `JT tgl ${inst.due_day} (${formatDueHint(inst.due_day, today)})`;
           lines.push(
             `• <b>${escapeHtml(inst.name)}</b> (${escapeHtml(wName)})`,
-            `  ${formatIDR(monthly)}/bln • Cicilan ${inst.paid_months}/${inst.total_months} • Sisa ${formatIDR(remAmount)} (${remMonths}x) • JT tgl ${inst.due_day} (${formatDueHint(inst.due_day, today)})`
+            `  ${formatIDR(monthly)}/bln • Cicilan ${inst.paid_months}/${inst.total_months} • Sisa ${formatIDR(remAmount)} (${remMonths}x) • ${dueLabel}`
           );
         }
         lines.push('', `<b>Total Cicilan/Bulan:</b> ${formatIDR(totalMonthly)}`);
@@ -2180,26 +2307,23 @@ export async function POST(request: Request) {
 
     // Intent 1: log_transaction
     if (routed.intent === 'log_transaction') {
-      const parsed = routed.transaction;
-
       if (routed.ambiguity && routed.ambiguity.is_ambiguous) {
         await sendAmbiguityPrompt({
           supabase,
           chatId,
           ambiguity: routed.ambiguity,
-          draft: parsed,
+          draft: routed.transaction,
           rawInput: text,
         });
         return NextResponse.json({ ok: true });
       }
 
-      if (parsed.type === 'transfer' && !parsed.destination_wallet_id) {
-        await sendTelegramMessage(
-          chatId,
-          '⚠️ Sepertinya ini transaksi transfer, tapi dompet tujuan belum terbaca. Coba tulis lebih jelas, misalnya: <code>transfer 1jt bca ke blu</code>'
-        );
-        return NextResponse.json({ ok: true });
-      }
+      const parsed =
+        routed.transaction.type === 'transfer' &&
+        (!routed.transaction.destination_wallet_id ||
+          routed.transaction.destination_wallet_id === routed.transaction.wallet_id)
+          ? downgradeInvalidTransferToExpense(routed.transaction, categories)
+          : routed.transaction;
 
       const { data: inserted, error: insertError } = await supabase
         .from('transactions')

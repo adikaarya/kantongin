@@ -636,8 +636,14 @@ Daftar Intent:
 7. "reconcile_wallet": menyesuaikan/koreksi saldo dompet ke angka target tertentu.
    Isi: wallet_name, target_balance.
 8. "create_installment": mencatat cicilan baru (bukan transaksi harian biasa).
-   Contoh: "cicilan hp 6jt cc 6x jatuh tempo tgl 20", "cicil laptop 12jt bca 12 bulan jt tgl 15", "cicilan motor 500rb/bln 10x spaylater tgl 5".
-   Isi: title (nama barang/cicilan), wallet_name, total_amount (jika disebut total), monthly_amount (jika disebut per bulan), total_months (tenor jumlah bulan), paid_months (default 0 jika tidak disebut), due_day (tanggal jatuh tempo 1-31, default 1 jika tidak disebut), notes (opsional).
+   Contoh: "cicilan hp 6jt cc 6x jatuh tempo tgl 20", "cicil laptop 12jt bca 12 bulan jt tgl 15", "cicilan motor 500rb/bln 10x spaylater tgl 5", "spaylater rutin 1467933 9x".
+   Isi: title (nama barang/cicilan), wallet_name, total_amount (jika disebut total tanpa "/bln" / "per bulan"), monthly_amount (jika disebut "/bln" / "per bulan"; jika yang disebut hanya total, isi null atau total_amount / total_months — JANGAN menyalin total_amount ke monthly_amount!), total_months (tenor jumlah bulan), paid_months (default 0 jika tidak disebut), due_day (tanggal jatuh tempo 1-31, default 1 jika tidak disebut), notes (opsional).
+
+ATURAN KETAT "transfer" VS "expense" (WAJIB):
+- Set transaction_type = "transfer" HANYA jika dompet tujuan adalah salah satu dompet MILIK PENGGUNA SENDIRI di daftar dompet (${wallets.map((w) => w.name).join(', ')}), termasuk pembayaran tagihan Kartu Kredit / SPayLater.
+- Jika pengguna mengirim uang ke ORANG LAIN, merchant, keluarga, pemilik kos, atau bank eksternal yang TIDAK ADA di daftar dompet (mis. "tf ke mama 500k", "transfer bayar kos 1,5jt bca", "tf seabank/mandiri/bri"):
+  WAJIB set transaction_type = "expense", wallet_name = bank/dompet sumber (contoh "BCA"), destination_wallet_name = null, dan pilih category_name yang paling cocok (contoh "Keluarga & Orang Tua" jika tersedia).
+- Jika pesan menyebut biaya admin / BI-FAST (mis. "tf mama 300k admin 2500"), set amount = 300000 + 2500 = 302500 dan sebutkan biaya admin di ai_note.
 
 ATURAN PEMBAYARAN TAGIHAN / UTANG (WAJIB):
 - Jika pengguna membayar tagihan SPayLater atau Kartu Kredit (misal "bayar tagihan spaylater 1,2jt pakai bca" atau "bayar cc 500k dari bca"):
@@ -951,10 +957,38 @@ Pesan pengguna:
     let totalAmount = Number.isFinite(rawTotal) && rawTotal > 0 ? Math.round(rawTotal) : 0;
     let monthlyAmount = Number.isFinite(rawMonthly) && rawMonthly > 0 ? Math.round(rawMonthly) : 0;
 
-    if (totalAmount <= 0 && monthlyAmount > 0) {
-      totalAmount = Math.round(monthlyAmount * totalMonths);
-    } else if (monthlyAmount <= 0 && totalAmount > 0) {
-      monthlyAmount = Math.round(totalAmount / totalMonths);
+    const mentionsPerMonth =
+      /(\/\s*(bln|bulan)|per\s*bulan|tiap\s*bulan|setiap\s*bulan|sebulan|bulanan)/i.test(text);
+
+    if (totalMonths > 1) {
+      if (totalAmount > 0 && monthlyAmount > 0) {
+        if (
+          monthlyAmount === totalAmount ||
+          Math.abs(monthlyAmount * totalMonths - totalAmount) >
+            Math.max(totalAmount * 0.15, totalMonths * 1000)
+        ) {
+          if (mentionsPerMonth) {
+            totalAmount = Math.round(monthlyAmount * totalMonths);
+          } else {
+            monthlyAmount = Math.round(totalAmount / totalMonths);
+          }
+        }
+      } else if (totalAmount <= 0 && monthlyAmount > 0) {
+        if (mentionsPerMonth) {
+          totalAmount = Math.round(monthlyAmount * totalMonths);
+        } else {
+          totalAmount = monthlyAmount;
+          monthlyAmount = Math.round(totalAmount / totalMonths);
+        }
+      } else if (monthlyAmount <= 0 && totalAmount > 0) {
+        monthlyAmount = Math.round(totalAmount / totalMonths);
+      }
+    } else {
+      if (totalAmount <= 0 && monthlyAmount > 0) {
+        totalAmount = monthlyAmount;
+      } else if (monthlyAmount <= 0 && totalAmount > 0) {
+        monthlyAmount = totalAmount;
+      }
     }
 
     if (totalAmount <= 0 || monthlyAmount <= 0) {
@@ -1045,10 +1079,46 @@ Pesan pengguna:
     rawDestWalletName: parsed.destination_wallet_name,
   });
 
+  const finalDraft =
+    !guarded.ambiguity &&
+    guarded.draft.type === 'transfer' &&
+    (!guarded.draft.destination_wallet_id ||
+      guarded.draft.destination_wallet_id === guarded.draft.wallet_id)
+      ? downgradeInvalidTransferToExpense(guarded.draft, categories)
+      : guarded.draft;
+
   return {
     intent: 'log_transaction',
-    transaction: guarded.draft,
+    transaction: finalDraft,
     ambiguity: guarded.ambiguity,
+  };
+}
+
+/**
+ * Safely downgrades a transfer draft whose destination does not match any owned wallet
+ * (or matches the source wallet) into an expense draft with an explanatory ai_note.
+ */
+export function downgradeInvalidTransferToExpense(
+  draft: MatchedTransactionDraft,
+  categories: Category[]
+): MatchedTransactionDraft {
+  const matchedCat = matchCategoryByName(draft.category_name || draft.title, 'expense', categories);
+  const noteText = 'Dicatat sebagai pengeluaran karena tujuan di luar dompet milikmu';
+  const existingNote = draft.ai_note?.trim() ?? '';
+  const aiNote = existingNote.includes(noteText)
+    ? existingNote
+    : existingNote
+      ? `${existingNote} • ${noteText}`
+      : noteText;
+
+  return {
+    ...draft,
+    type: 'expense',
+    destination_wallet_id: null,
+    destination_wallet_name: null,
+    category_id: matchedCat?.id ?? null,
+    category_name: matchedCat?.name ?? null,
+    ai_note: aiNote,
   };
 }
 
@@ -1095,23 +1165,24 @@ Tugasmu: Baca foto struk belanja, nota, bukti transfer, atau screenshot pembayar
 ${cleanCaption ? `Caption tambahan dari pengguna:\n"${cleanCaption}"` : '(Tidak ada caption tambahan dari pengguna.)'}
 
 ATURAN EKSTRAKSI (WAJIB):
-1. "title": Nama merchant/toko + ringkasan singkat (contoh: "Indomaret - Snack & Minuman", "Kopi Tuku", "Transfer ke BCA"). Maksimal 80 karakter.
+1. "title": Nama merchant/toko + ringkasan singkat (contoh: "Indomaret - Snack & Minuman", "Kopi Tuku", "Transfer ke Mama"). Maksimal 80 karakter.
 2. "amount": Total akhir yang benar-benar dibayar dalam Rupiah (bilangan bulat, tanpa titik/koma).
-   - Cari: Grand Total, Total Bayar, Total Pembayaran, Total Belanja, Total Tagihan, atau Nominal Transfer.
+   - Cari: Grand Total, Total Bayar, Total Pembayaran, Total Belanja, Total Tagihan, atau Total Transfer.
+   - BIAYA ADMIN TRANSFER / BI-FAST: Jika screenshot bukti transfer bank menampilkan "Amount" / "Nominal" DAN "Fee" / "Biaya Admin" / "Biaya BI-FAST" secara terpisah (contoh: Amount 300.000 + Fee 2.500), WAJIB jumlahkan menjadi 302500! (Jangan menjumlahkan dua kali jika baris "Total" sudah mencakup biaya admin.)
    - ABAIKAN: subtotal sebelum diskon/pajak, nominal diskon saja, uang Tunai/Cash yang diserahkan, dan Kembalian/Change.
    - Jika tidak terbaca sama sekali, isi 0.
 3. "transaction_type":
-   - "expense" untuk struk belanja, makanan, QRIS merchant, langganan, dll.
+   - "transfer" HANYA jika tujuan pengiriman adalah salah satu dompet MILIK PENGGUNA SENDIRI di daftar dompet (${wallets.map((w) => w.name).join(', ')}), termasuk pembayaran tagihan Kartu Kredit / SPayLater.
+   - "expense" untuk struk belanja, makanan, QRIS merchant, langganan, ATAU bukti transfer bank ("Transfer Successful", BI-FAST, Virtual Account) ke ORANG LAIN, merchant, keluarga, pemilik kos, atau bank eksternal yang TIDAK ADA di daftar dompet (contoh caption "kasih mama", "bayar kos", atau bank luar seperti SeaBank/Mandiri/BRI).
    - "income" untuk bukti uang masuk / transfer diterima / gaji masuk.
-   - "transfer" untuk transfer antar dompet sendiri atau pembayaran tagihan Kartu Kredit / SPayLater.
 4. "wallet_name":
    - Deteksi dari branding screenshot / metode pembayaran pada struk (m-BCA / myBCA -> "BCA", Blu -> "Blu", GoPay -> "GoPay", ShopeePay -> "ShopeePay", SPayLater -> "SPayLater", Kartu Kredit / Visa / Mastercard -> "Kartu Kredit") atau dari caption.
    - Jika metode bayar di struk hanya tertulis umum (misal tunai tanpa info dompet, atau logo tidak jelas) dan TIDAK disebut di caption, biarkan null.
    - Jika caption atau struk hanya menulis ambigu "spay" / "shopee" tanpa jelas ShopeePay atau SPayLater, JANGAN menebak! Set ambiguity.
-5. "destination_wallet_name": Isi hanya jika "transaction_type" = "transfer" (contoh: bayar tagihan SPayLater / Kartu Kredit, atau transfer ke Blu/GoPay/BCA).
-6. "category_name": Pilih kategori paling cocok dari daftar kategori di bawah. Untuk "transfer", isi null.
+5. "destination_wallet_name": Isi hanya jika "transaction_type" = "transfer" dan tujuan benar-benar ada di daftar dompet milik pengguna (contoh: SPayLater, Kartu Kredit, Blu, GoPay, BCA). Selain itu WAJIB null.
+6. "category_name": Pilih kategori paling cocok dari daftar kategori di bawah (contoh: untuk transfer ke orang tua/keluarga pilih kategori keluarga seperti "Keluarga & Orang Tua" jika ada). Untuk "transfer" antar dompet sendiri, isi null.
 7. "transaction_date": Format YYYY-MM-DD jika tanggal terlihat jelas pada struk/screenshot. Jika tidak jelas atau tidak ada, gunakan "${today}".
-8. "ai_note": Ringkasan singkat berbahasa Indonesia tentang apa yang terbaca dari struk/screenshot (misal daftar item utama, merchant, atau metode bayar yang terdeteksi).
+8. "ai_note": Ringkasan singkat berbahasa Indonesia tentang apa yang terbaca dari struk/screenshot (daftar item utama, merchant, metode bayar, dan WAJIB sebutkan rincian biaya admin / BI-FAST bila ada, contoh: "Nominal Rp300.000 + biaya BI-FAST Rp2.500").
 
 ATURAN AMBIGUITAS:
 - Jika pengguna atau struk hanya menyebut "spay" atau "shopee" tanpa jelas ShopeePay atau SPayLater:
@@ -1248,8 +1319,16 @@ ${categoryNames}`;
     };
   }
 
+  const finalDraft =
+    !finalAmbiguity &&
+    guarded.draft.type === 'transfer' &&
+    (!guarded.draft.destination_wallet_id ||
+      guarded.draft.destination_wallet_id === guarded.draft.wallet_id)
+      ? downgradeInvalidTransferToExpense(guarded.draft, categories)
+      : guarded.draft;
+
   return {
-    transaction: guarded.draft,
+    transaction: finalDraft,
     ambiguity: finalAmbiguity,
   };
 }

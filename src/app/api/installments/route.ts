@@ -94,25 +94,41 @@ export async function POST(request: Request) {
       );
     }
 
+    const rawNextDue =
+      typeof body.next_due_date === 'string' && body.next_due_date.trim()
+        ? body.next_due_date.trim()
+        : null;
+    if (rawNextDue && !/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(rawNextDue)) {
+      return NextResponse.json(
+        { error: 'next_due_date harus berformat YYYY-MM-DD.' },
+        { status: 400 }
+      );
+    }
+
     const paid_months = Number.isFinite(rawPaid)
       ? Math.min(total_months, Math.max(0, rawPaid))
       : 0;
     const status = paid_months >= total_months ? 'paid_off' : 'active';
 
+    const insertPayload: Record<string, unknown> = {
+      name,
+      wallet_id,
+      total_amount,
+      monthly_amount,
+      total_months,
+      paid_months,
+      due_day,
+      status,
+      notes,
+    };
+    if (rawNextDue) {
+      insertPayload.next_due_date = rawNextDue;
+    }
+
     const supabase = getSupabaseAdmin();
     const { data, error } = await supabase
       .from('installments')
-      .insert({
-        name,
-        wallet_id,
-        total_amount,
-        monthly_amount,
-        total_months,
-        paid_months,
-        due_day,
-        status,
-        notes,
-      })
+      .insert(insertPayload)
       .select('*')
       .single();
 

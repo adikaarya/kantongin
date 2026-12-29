@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { isAuthenticated } from '@/lib/auth';
-import { getJakartaDateString } from '@/lib/format';
+import { advanceDateByOneMonth, getJakartaDateString } from '@/lib/format';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import type { Installment, Wallet } from '@/types/finance';
 
@@ -41,10 +41,20 @@ export async function PATCH(
 
       const nextPaidMonths = Math.min(inst.total_months, Number(inst.paid_months) + 1);
       const nextStatus = nextPaidMonths >= inst.total_months ? 'paid_off' : 'active';
+      const payUpdates: Record<string, unknown> = {
+        paid_months: nextPaidMonths,
+        status: nextStatus,
+      };
+      if ('next_due_date' in existing) {
+        payUpdates.next_due_date =
+          nextStatus === 'paid_off'
+            ? null
+            : advanceDateByOneMonth(inst.next_due_date, inst.due_day);
+      }
 
       const { data: updated, error: updErr } = await supabase
         .from('installments')
-        .update({ paid_months: nextPaidMonths, status: nextStatus })
+        .update(payUpdates)
         .eq('id', id)
         .select('*')
         .single();
@@ -133,6 +143,21 @@ export async function PATCH(
         return NextResponse.json({ error: 'Tanggal jatuh tempo harus 1–31.' }, { status: 400 });
       }
       updates.due_day = val;
+    }
+    if ('next_due_date' in body) {
+      if (body.next_due_date === null || body.next_due_date === undefined || body.next_due_date === '') {
+        updates.next_due_date = null;
+      } else if (
+        typeof body.next_due_date === 'string' &&
+        /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(body.next_due_date.trim())
+      ) {
+        updates.next_due_date = body.next_due_date.trim();
+      } else {
+        return NextResponse.json(
+          { error: 'Tanggal jatuh tempo berikutnya harus berformat YYYY-MM-DD.' },
+          { status: 400 }
+        );
+      }
     }
     if (body.status === 'active' || body.status === 'paid_off') {
       updates.status = body.status;

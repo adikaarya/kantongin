@@ -25,6 +25,7 @@ export interface Wallet {
   credit_limit: number | null;
   billing_date: number | null;
   due_date: number | null;
+  next_due_date?: string | null;
   icon: string | null;
 }
 
@@ -44,6 +45,7 @@ export interface Installment {
   total_months: number;
   paid_months: number;
   due_day: number;
+  next_due_date?: string | null;
   status: InstallmentStatus;
   notes: string | null;
 }

@@ -69,6 +69,7 @@ export function createInitialDemoState(): DemoState {
       credit_limit: 6000000,
       billing_date: 5,
       due_date: 15,
+      next_due_date: '2027-02-01',
       icon: 'shopping-bag',
     },
     {
@@ -80,6 +81,7 @@ export function createInitialDemoState(): DemoState {
       credit_limit: 15000000,
       billing_date: 20,
       due_date: 5,
+      next_due_date: '2027-01-04',
       icon: 'credit-card',
     },
   ];
@@ -645,6 +647,7 @@ export function createInitialDemoState(): DemoState {
       total_months: 12,
       paid_months: 5,
       due_day: 20,
+      next_due_date: '2027-01-20',
       status: 'active',
       notes: 'Cicilan 0% Kartu Kredit',
     },
@@ -657,6 +660,7 @@ export function createInitialDemoState(): DemoState {
       total_months: 6,
       paid_months: 2,
       due_day: 15,
+      next_due_date: '2027-02-01',
       status: 'active',
       notes: 'Setup kerja WFH',
     },
