@@ -28,10 +28,6 @@ export const metadata: Metadata = {
     statusBarStyle: 'black-translucent',
     title: 'Kantongin',
   },
-  icons: {
-    icon: '/icons/icon-192.svg',
-    apple: '/icons/icon-192.svg',
-  },
 };
 
 export const viewport: Viewport = {

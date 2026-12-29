@@ -1,12 +1,12 @@
 'use client';
 
 import React, { useState } from 'react';
+import Image from 'next/image';
 import {
   ArrowRight,
   Lock,
   ShieldCheck,
   Sparkles,
-  Wallet,
   X,
 } from 'lucide-react';
 import { useApp } from '@/context/AppContext';
@@ -51,10 +51,17 @@ export function LockScreen({ asModal = false }: { asModal?: boolean }) {
       )}
 
       <div className="flex flex-col items-center text-center mb-7">
-        <div className="w-14 h-14 rounded-2xl hero-gradient flex items-center justify-center shadow-lg shadow-violet-900/40 mb-4">
-          <Wallet className="w-7 h-7 text-white" />
+        <div className="flex items-center justify-center gap-3 mb-2">
+          <Image
+            src="/logo.png"
+            alt="Kantongin"
+            width={44}
+            height={44}
+            priority
+            className="w-11 h-11 rounded-lg object-cover border border-violet-500/30 shadow-lg shadow-violet-900/40 shrink-0"
+          />
+          <h1 className="text-2xl font-bold tracking-tight text-white">Kantongin</h1>
         </div>
-        <h1 className="text-2xl font-bold tracking-tight text-white">Kantongin</h1>
         <p className="text-sm text-[#A1A1B5] mt-1.5 max-w-xs leading-relaxed">
           {asModal
             ? 'Masukkan passcode untuk mengakses data asli di Supabase.'

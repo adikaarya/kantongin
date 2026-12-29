@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -44,9 +45,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   if (mode === 'loading') {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-4 bg-[#0B0B10]">
-        <div className="w-12 h-12 rounded-2xl hero-gradient flex items-center justify-center animate-pulse">
-          <Wallet className="w-6 h-6 text-white" />
-        </div>
+        <Image
+          src="/logo.png"
+          alt="Kantongin"
+          width={48}
+          height={48}
+          priority
+          className="w-12 h-12 rounded-lg object-cover border border-violet-500/30 shadow-lg shadow-violet-950/60 animate-pulse"
+        />
         <p className="text-sm text-[#A1A1B5]">Memuat Kantongin...</p>
       </div>
     );
@@ -63,9 +69,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 border-r border-[#242433] bg-[#0E0E15]/95 backdrop-blur px-4 py-6 z-30">
         <div className="flex items-center gap-3 px-2 mb-8">
-          <div className="w-10 h-10 rounded-2xl hero-gradient flex items-center justify-center shadow-lg shadow-violet-950/60 shrink-0">
-            <Wallet className="w-5 h-5 text-white" />
-          </div>
+          <Image
+            src="/logo.png"
+            alt="Kantongin"
+            width={40}
+            height={40}
+            priority
+            className="w-10 h-10 rounded-lg object-cover border border-violet-500/30 shadow-lg shadow-violet-950/60 shrink-0"
+          />
           <div className="min-w-0">
             <div className="text-base font-bold text-white tracking-tight">Kantongin</div>
             <div className="text-[11px] text-[#6E6E85] flex items-center gap-1">
@@ -145,9 +156,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <header className="sticky top-0 z-20 border-b border-[#242433]/80 bg-[#0B0B10]/85 backdrop-blur-md">
           <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="lg:hidden w-8 h-8 rounded-xl hero-gradient flex items-center justify-center shrink-0">
-                <Wallet className="w-4 h-4 text-white" />
-              </div>
+              <Image
+                src="/logo.png"
+                alt="Kantongin"
+                width={32}
+                height={32}
+                priority
+                className="w-8 h-8 rounded-lg object-cover border border-violet-500/30 shrink-0"
+              />
               <div className="min-w-0">
                 <span className="text-base sm:text-lg font-bold tracking-tight text-white">
                   Kantongin
