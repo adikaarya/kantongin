@@ -302,3 +302,167 @@ export function parseIndonesianAmount(raw: string): number | null {
   if (!Number.isFinite(value) || value <= 0) return null;
   return Math.round(value);
 }
+
+/**
+ * Compact signed cashflow string without "Rp" prefix for narrow calendar cells.
+ * Examples: 5_100_000 -> "+5,1 jt", -150_000 -> "-150 rb", 0 -> "0".
+ */
+export function formatCalendarCashflow(netAmount: number): string {
+  const safe = Number.isFinite(netAmount) ? Math.round(netAmount) : 0;
+  if (safe === 0) return '0';
+  const sign = safe > 0 ? '+' : '-';
+  const abs = Math.abs(safe);
+
+  if (abs >= 1_000_000_000) {
+    return `${sign}${(abs / 1_000_000_000).toFixed(1).replace('.', ',').replace(/,0$/, '')} M`;
+  }
+  if (abs >= 1_000_000) {
+    return `${sign}${(abs / 1_000_000).toFixed(1).replace('.', ',').replace(/,0$/, '')} jt`;
+  }
+  if (abs >= 1_000) {
+    return `${sign}${Math.round(abs / 1_000)} rb`;
+  }
+  return `${sign}${abs}`;
+}
+
+export function shiftMonthYear(monthYear: string, deltaMonths: number): string {
+  const [y, m] = monthYear.split('-').map(Number);
+  if (!y || !m) return monthYear;
+  const total = y * 12 + (m - 1) + deltaMonths;
+  const nextY = Math.floor(total / 12);
+  const nextM = (total % 12 + 12) % 12 + 1;
+  return `${nextY}-${pad2(nextM)}`;
+}
+
+export function getMonthDateRange(monthYear: string): {
+  startDate: string;
+  endDate: string;
+  daysInMonth: number;
+} {
+  const [y, m] = monthYear.split('-').map(Number);
+  const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return {
+    startDate: `${y}-${pad2(m)}-01`,
+    endDate: `${y}-${pad2(m)}-${pad2(daysInMonth)}`,
+    daysInMonth,
+  };
+}
+
+export function formatPeriodLabel(
+  startDate: string,
+  endDate: string,
+  startDay?: BudgetCycleStartDay
+): string {
+  const startY = Number(startDate.slice(0, 4));
+  const endY = Number(endDate.slice(0, 4));
+  const isFullCalendarMonth =
+    startDate.slice(0, 7) === endDate.slice(0, 7) &&
+    startDate.endsWith('-01') &&
+    Number(endDate.slice(8, 10)) ===
+      new Date(Date.UTC(endY, Number(endDate.slice(5, 7)), 0)).getUTCDate();
+
+  if (isFullCalendarMonth && (startDay === 1 || startDay === undefined)) {
+    return `1 – ${formatShortDateID(endDate, true)}`;
+  }
+
+  return `${formatShortDateID(startDate, startY !== endY)} – ${formatShortDateID(endDate, true)}`;
+}
+
+export function getBudgetCycleByOffset(
+  startDay: BudgetCycleStartDay = 25,
+  offsetMonths = 0,
+  nowInJakarta: Date | string = new Date()
+): BudgetCycleInfo {
+  const active = getActiveBudgetCycle(startDay, nowInJakarta);
+  if (offsetMonths === 0) return active;
+
+  const targetMonthYear = shiftMonthYear(active.monthYearKey, offsetMonths);
+  const [endY, endM] = targetMonthYear.split('-').map(Number);
+
+  let startDate: string;
+  let endDate: string;
+
+  if (startDay === 1) {
+    const daysInMonth = new Date(Date.UTC(endY, endM, 0)).getUTCDate();
+    startDate = `${endY}-${pad2(endM)}-01`;
+    endDate = `${endY}-${pad2(endM)}-${pad2(daysInMonth)}`;
+  } else {
+    const prevMonthYear = shiftMonthYear(targetMonthYear, -1);
+    startDate = `${prevMonthYear}-25`;
+    endDate = `${targetMonthYear}-24`;
+  }
+
+  const cycleLabel = formatPeriodLabel(startDate, endDate, startDay);
+
+  let remainingDays = 0;
+  if (offsetMonths > 0) {
+    const [sY, sM, sD] = startDate.split('-').map(Number);
+    const [eY, eM, eD] = endDate.split('-').map(Number);
+    remainingDays = Math.max(
+      1,
+      Math.round((Date.UTC(eY, eM - 1, eD) - Date.UTC(sY, sM - 1, sD)) / 86_400_000) + 1
+    );
+  }
+
+  return {
+    startDay,
+    startDate,
+    endDate,
+    remainingDays,
+    cycleLabel,
+    monthYearKey: targetMonthYear,
+  };
+}
+
+export function getPreviousPeriodRange(
+  startDate: string,
+  endDate: string,
+  startDay: BudgetCycleStartDay
+): { startDate: string; endDate: string; label: string } {
+  const [sY, sM, sD] = startDate.split('-').map(Number);
+  const [eY, eM, eD] = endDate.split('-').map(Number);
+  const endMonthDays = new Date(Date.UTC(eY, eM, 0)).getUTCDate();
+
+  let prevStart: string;
+  let prevEnd: string;
+
+  const isFullCalendarMonth =
+    sY === eY && sM === eM && sD === 1 && eD === endMonthDays;
+  const isCycle25To24 =
+    sD === 25 && eD === 24 && shiftMonthYear(startDate.slice(0, 7), 1) === endDate.slice(0, 7);
+
+  if (isFullCalendarMonth) {
+    const prevMY = shiftMonthYear(startDate.slice(0, 7), -1);
+    const range = getMonthDateRange(prevMY);
+    prevStart = range.startDate;
+    prevEnd = range.endDate;
+  } else if (isCycle25To24) {
+    const prevStartMY = shiftMonthYear(startDate.slice(0, 7), -1);
+    const prevEndMY = startDate.slice(0, 7);
+    prevStart = `${prevStartMY}-25`;
+    prevEnd = `${prevEndMY}-24`;
+  } else {
+    const lenDays =
+      Math.max(1, Math.round((Date.UTC(eY, eM - 1, eD) - Date.UTC(sY, sM - 1, sD)) / 86_400_000) + 1);
+    prevStart = shiftJakartaDate(-lenDays, startDate);
+    prevEnd = shiftJakartaDate(-1, startDate);
+  }
+
+  return {
+    startDate: prevStart,
+    endDate: prevEnd,
+    label: formatPeriodLabel(prevStart, prevEnd, startDay),
+  };
+}
+
+export function inferPeriodMonthYearKey(
+  startDate: string,
+  endDate: string,
+  startDay: BudgetCycleStartDay
+): string {
+  if (startDay === 25 && endDate.endsWith('-24')) {
+    return endDate.slice(0, 7);
+  }
+  return startDate.slice(0, 7);
+}
+

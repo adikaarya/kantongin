@@ -21,7 +21,9 @@ export default function TransactionsPage() {
     mode,
     demoState,
     dataRevision,
+    bumpRevision,
     addDemoTransaction,
+    updateDemoTransaction,
     updateDemoTransactionStatus,
     deleteDemoTransaction,
     showToast,
@@ -38,8 +40,9 @@ export default function TransactionsPage() {
   const [typeFilter, setTypeFilter] = useState('');
   const [bucketFilter, setBucketFilter] = useState('');
 
-  // Add Transaction Modal
+  // Add / Edit Transaction Modal
   const [addOpen, setAddOpen] = useState(false);
+  const [editingTx, setEditingTx] = useState<EnrichedTransaction | null>(null);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({
     title: '',
@@ -160,7 +163,7 @@ export default function TransactionsPage() {
         status === 'approved' ? 'Transaksi disetujui.' : 'Transaksi dibuang.',
         status === 'approved' ? 'emerald' : 'info'
       );
-      void fetchRealTransactions();
+      bumpRevision();
     } catch {
       showToast('Koneksi bermasalah.', 'rose');
     }
@@ -179,13 +182,14 @@ export default function TransactionsPage() {
         return;
       }
       showToast('Transaksi berhasil dihapus.', 'info');
-      void fetchRealTransactions();
+      bumpRevision();
     } catch {
       showToast('Koneksi bermasalah.', 'rose');
     }
   };
 
   const handleOpenAdd = () => {
+    setEditingTx(null);
     setForm({
       title: '',
       amount: '',
@@ -198,7 +202,50 @@ export default function TransactionsPage() {
     setAddOpen(true);
   };
 
-  const handleAddSubmit = async (e: React.FormEvent) => {
+  const handleOpenEdit = (tx: EnrichedTransaction) => {
+    setEditingTx(tx);
+    const otherWalletId =
+      wallets.find((w) => w.id !== tx.wallet_id)?.id ?? '';
+    setForm({
+      title: tx.title,
+      amount: String(Math.round(Number(tx.amount))),
+      type: tx.type,
+      wallet_id: tx.wallet_id,
+      destination_wallet_id: tx.destination_wallet_id ?? otherWalletId,
+      category_id: tx.category_id ?? '',
+      transaction_date: tx.transaction_date,
+    });
+    setAddOpen(true);
+  };
+
+  const handleCloseModal = () => {
+    setAddOpen(false);
+    setEditingTx(null);
+  };
+
+  const handleTypeChange = (nextType: TransactionType) => {
+    setForm((f) => {
+      const validCats =
+        nextType === 'income'
+          ? categories.filter((c) => c.bucket === 'pemasukan')
+          : nextType === 'transfer'
+            ? categories.filter((c) => c.bucket === 'tabungan')
+            : categories.filter((c) => c.bucket !== 'pemasukan');
+      const keepCategory = validCats.some((c) => c.id === f.category_id);
+      let nextDest = f.destination_wallet_id;
+      if (nextType === 'transfer' && (!nextDest || nextDest === f.wallet_id)) {
+        nextDest = wallets.find((w) => w.id !== f.wallet_id)?.id ?? '';
+      }
+      return {
+        ...f,
+        type: nextType,
+        category_id: keepCategory ? f.category_id : '',
+        destination_wallet_id: nextDest,
+      };
+    });
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const amount = Number(form.amount);
     if (!form.title.trim() || !Number.isFinite(amount) || amount <= 0 || !form.wallet_id) {
@@ -226,9 +273,40 @@ export default function TransactionsPage() {
       transaction_date: form.transaction_date,
     };
 
+    if (editingTx) {
+      if (mode === 'demo') {
+        updateDemoTransaction(editingTx.id, payload);
+        handleCloseModal();
+        showToast('Transaksi diperbarui (Demo Mode).', 'emerald');
+        return;
+      }
+
+      setSaving(true);
+      try {
+        const res = await fetch(`/api/transactions/${editingTx.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          showToast(json.error ?? 'Gagal memperbarui transaksi.', 'rose');
+          return;
+        }
+        handleCloseModal();
+        showToast('Transaksi berhasil diperbarui.', 'emerald');
+        bumpRevision();
+      } catch {
+        showToast('Koneksi bermasalah.', 'rose');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     if (mode === 'demo') {
       addDemoTransaction(payload);
-      setAddOpen(false);
+      handleCloseModal();
       showToast('Transaksi ditambahkan (Demo Mode).', 'emerald');
       return;
     }
@@ -245,9 +323,9 @@ export default function TransactionsPage() {
         showToast(json.error ?? 'Gagal menyimpan transaksi.', 'rose');
         return;
       }
-      setAddOpen(false);
+      handleCloseModal();
       showToast('Transaksi berhasil ditambahkan.', 'emerald');
-      void fetchRealTransactions();
+      bumpRevision();
     } catch {
       showToast('Koneksi bermasalah.', 'rose');
     } finally {
@@ -390,6 +468,7 @@ export default function TransactionsPage() {
                     tx={tx}
                     onApprove={(id) => void handleReview(id, 'approved')}
                     onDiscard={(id) => void handleReview(id, 'discarded')}
+                    onEdit={handleOpenEdit}
                     onDelete={(id) => void handleDelete(id)}
                   />
                 ))}
@@ -399,14 +478,18 @@ export default function TransactionsPage() {
         </div>
       )}
 
-      {/* Add Manual Transaction Modal */}
+      {/* Add / Edit Transaction Modal */}
       <Modal
         open={addOpen}
-        onClose={() => setAddOpen(false)}
-        title="Catat Transaksi Manual"
-        subtitle="Pilih pengeluaran, pemasukan, atau transfer antar dompet."
+        onClose={handleCloseModal}
+        title={editingTx ? 'Edit Transaksi' : 'Catat Transaksi Manual'}
+        subtitle={
+          editingTx
+            ? 'Perbarui detail transaksi. Saldo dompet & laporan akan langsung disesuaikan.'
+            : 'Pilih pengeluaran, pemasukan, atau transfer antar dompet.'
+        }
       >
-        <form onSubmit={handleAddSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-4">
           {/* Type Switcher */}
           <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-[#0B0B10] border border-[#242433] p-1">
             {(
@@ -419,7 +502,7 @@ export default function TransactionsPage() {
               <button
                 key={opt.value}
                 type="button"
-                onClick={() => setForm((f) => ({ ...f, type: opt.value, category_id: '' }))}
+                onClick={() => handleTypeChange(opt.value)}
                 className={`rounded-lg py-2 text-xs font-semibold transition cursor-pointer ${
                   form.type === opt.value
                     ? opt.value === 'income'
@@ -543,7 +626,11 @@ export default function TransactionsPage() {
             disabled={saving}
             className="w-full rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-50 py-3 text-sm font-semibold text-white transition cursor-pointer"
           >
-            {saving ? 'Menyimpan...' : 'Simpan Transaksi'}
+            {saving
+              ? 'Menyimpan...'
+              : editingTx
+                ? 'Simpan Perubahan'
+                : 'Simpan Transaksi'}
           </button>
         </form>
       </Modal>

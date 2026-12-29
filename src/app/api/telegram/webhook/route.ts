@@ -15,6 +15,7 @@ import {
   isAmbiguousShopeeText,
   matchCategoryExactOrPartial,
   matchWalletByName,
+  parseReceiptImageWithGemini,
   routeTelegramMessageWithGemini,
   type ActivePendingDraftContext,
   type AmbiguityPrompt,
@@ -25,8 +26,10 @@ import { fetchActiveCycleBudgetData, getBudgetCycleStartDay } from '@/lib/settin
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import {
   answerCallbackQuery,
+  downloadTelegramFileAsBase64,
   editTelegramMessage,
   escapeHtml,
+  sendTelegramChatAction,
   sendTelegramMessage,
   type TelegramInlineButton,
   type TelegramReplyMarkup,
@@ -51,11 +54,29 @@ interface TelegramUser {
   username?: string;
 }
 
+interface TelegramPhotoSize {
+  file_id: string;
+  file_unique_id?: string;
+  width?: number;
+  height?: number;
+  file_size?: number;
+}
+
+interface TelegramDocument {
+  file_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
 interface TelegramMessage {
   message_id: number;
   from?: TelegramUser;
   chat: { id: number };
   text?: string;
+  caption?: string;
+  photo?: TelegramPhotoSize[];
+  document?: TelegramDocument;
 }
 
 interface TelegramCallbackQuery {
@@ -1141,9 +1162,24 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  // 3. Handle incoming text messages
+  // 3. Handle incoming text, photo, or image document messages
   const message = update.message;
-  if (!message || !message.text) {
+  if (!message) {
+    return NextResponse.json({ ok: true });
+  }
+
+  const largestPhoto =
+    Array.isArray(message.photo) && message.photo.length > 0
+      ? message.photo[message.photo.length - 1]
+      : null;
+  const imageDocument =
+    message.document?.mime_type?.toLowerCase().startsWith('image/')
+      ? message.document
+      : null;
+  const hasImage = Boolean(largestPhoto || imageDocument);
+  const hasText = Boolean(message.text && message.text.trim());
+
+  if (!hasImage && !hasText) {
     return NextResponse.json({ ok: true });
   }
 
@@ -1158,7 +1194,107 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: true });
   }
 
-  const text = message.text.trim();
+  // 3a. Handle receipt photo or payment screenshot
+  if (hasImage) {
+    try {
+      void sendTelegramChatAction(chatId, 'typing').catch(() => {});
+      const supabase = getSupabaseAdmin();
+      const [walletsRes, categoriesRes] = await Promise.all([
+        supabase.from('wallets').select('*').order('name', { ascending: true }),
+        supabase.from('categories').select('*').order('name', { ascending: true }),
+      ]);
+
+      if (walletsRes.error || categoriesRes.error) {
+        await sendTelegramMessage(
+          chatId,
+          'Gagal membaca data dompet/kategori dari database.'
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const wallets = (walletsRes.data ?? []) as Wallet[];
+      const categories = (categoriesRes.data ?? []) as Category[];
+      const fileId = largestPhoto ? largestPhoto.file_id : imageDocument!.file_id;
+      const { base64, mimeType } = await downloadTelegramFileAsBase64(
+        fileId,
+        imageDocument?.mime_type
+      );
+
+      const caption = (message.caption ?? '').trim();
+      const rawInput = caption || '[Foto Struk]';
+      const result = await parseReceiptImageWithGemini({
+        base64,
+        mimeType,
+        caption,
+        wallets,
+        categories,
+      });
+
+      const parsed = result.transaction;
+
+      if (result.ambiguity && result.ambiguity.is_ambiguous) {
+        await sendAmbiguityPrompt({
+          supabase,
+          chatId,
+          ambiguity: result.ambiguity,
+          draft: parsed,
+          rawInput,
+        });
+        return NextResponse.json({ ok: true });
+      }
+
+      if (parsed.type === 'transfer' && !parsed.destination_wallet_id) {
+        await sendTelegramMessage(
+          chatId,
+          '⚠️ Sepertinya ini bukti transfer/pembayaran tagihan, tapi dompet tujuan belum terbaca. Kirim ulang dengan caption lebih jelas, misalnya: <code>bayar tagihan spaylater dari bca</code>'
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const { data: inserted, error: insertError } = await supabase
+        .from('transactions')
+        .insert({
+          title: parsed.title,
+          amount: parsed.amount,
+          type: parsed.type,
+          wallet_id: parsed.wallet_id,
+          destination_wallet_id: parsed.destination_wallet_id,
+          category_id: parsed.category_id,
+          transaction_date: parsed.transaction_date,
+          status: 'pending',
+          source: 'telegram',
+          raw_input: rawInput,
+          ai_note: parsed.ai_note,
+        })
+        .select('id')
+        .single();
+
+      if (insertError || !inserted) {
+        await sendTelegramMessage(
+          chatId,
+          `Gagal menyimpan draf dari struk: ${escapeHtml(insertError?.message ?? 'Unknown error')}`
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const cardHtml = formatTransactionDraftCard(parsed, '📸 Draf Transaksi dari Struk');
+      await sendTelegramMessage(chatId, cardHtml, {
+        reply_markup: buildPendingTransactionKeyboard(String(inserted.id)),
+      });
+      return NextResponse.json({ ok: true });
+    } catch (err) {
+      console.error('Telegram receipt OCR error:', err);
+      const messageText =
+        err instanceof Error ? err.message : 'Gagal membaca foto struk dengan AI.';
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ Maaf, belum bisa membaca foto struk ini: ${escapeHtml(messageText)}\nKamu bisa coba kirim foto yang lebih jelas, tambahkan caption, atau gunakan:\n<code>/manual keluar | nominal | dompet | kategori | judul</code>`
+      );
+      return NextResponse.json({ ok: true });
+    }
+  }
+
+  const text = message.text!.trim();
   const command = text.split(/\s+/)[0].split('@')[0].toLowerCase();
 
   try {
@@ -1167,9 +1303,12 @@ export async function POST(request: Request) {
     // /start
     if (command === '/start') {
       const welcome = [
-        '<b>Halo! Selamat datang di Kantongin (@UncGoberBot) v1.2</b> 👋',
+        '<b>Halo! Selamat datang di Kantongin (@UncGoberBot) v2.0</b> 👋',
         '',
-        'Kelola keuangan langsung pakai bahasa sehari-hari. AI akan menyiapkan draf &amp; meminta konfirmasi sebelum mengubah database.',
+        'Kelola keuangan langsung pakai bahasa sehari-hari atau foto struk. AI akan menyiapkan draf &amp; meminta konfirmasi sebelum mengubah database.',
+        '',
+        '<b>Scan Foto Struk &amp; Bukti Bayar (BARU!):</b>',
+        '• Kirim langsung <b>foto struk belanja</b> atau <b>screenshot pembayaran QRIS / m-banking / e-wallet</b> (boleh pakai caption opsional, mis. <code>pakai bca</code>).',
         '',
         '<b>Contoh pesan natural:</b>',
         '• <code>mie ayam 25k shopeepay</code> (catat pengeluaran)',

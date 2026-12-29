@@ -187,3 +187,66 @@ export interface BotPendingAction {
   payload: Record<string, unknown>;
   status: 'pending' | 'confirmed' | 'cancelled';
 }
+
+export interface ReportKpiSummary {
+  income: number;
+  expense: number;
+  saved: number;
+  savingsRate: number;
+  prevIncome: number;
+  prevExpense: number;
+  prevSaved: number;
+  prevSavingsRate: number;
+  incomeChangePct: number | null;
+  expenseChangePct: number | null;
+  savedChangePct: number | null;
+  savingsRateDeltaPts: number;
+}
+
+export interface ReportBreakdownItem {
+  id: string;
+  name: string;
+  icon: string | null;
+  bucket?: BucketType | null;
+  walletType?: WalletType | null;
+  amount: number;
+  percentage: number;
+  count: number;
+  color: string;
+}
+
+export interface ReportBudgetSummary {
+  totalCategories: number;
+  safeCount: number;
+  warningCount: number;
+  overCount: number;
+  totalLimit: number;
+  totalSpent: number;
+}
+
+export interface ReportData {
+  budgetCycleStartDay: BudgetCycleStartDay;
+  period: {
+    startDate: string;
+    endDate: string;
+    label: string;
+    monthYearKey: string;
+  };
+  previousPeriod: {
+    startDate: string;
+    endDate: string;
+    label: string;
+  };
+  kpi: ReportKpiSummary;
+  incomeByCategory: ReportBreakdownItem[];
+  expenseByCategory: ReportBreakdownItem[];
+  expenseByWallet: ReportBreakdownItem[];
+  budgetSummary: ReportBudgetSummary;
+  transactions: EnrichedTransaction[];
+}
+
+export interface CalendarMonthData {
+  month: string;
+  dailyCashflow: DailyCashflow[];
+  transactions: EnrichedTransaction[];
+}

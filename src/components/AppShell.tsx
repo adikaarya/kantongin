@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
   ArrowLeftRight,
+  BarChart3,
   Bot,
   Eye,
   EyeOff,
@@ -23,6 +24,7 @@ const NAV_ITEMS = [
   { href: '/wallets', label: 'Dompet', icon: Wallet },
   { href: '/transactions', label: 'Transaksi', icon: ArrowLeftRight },
   { href: '/budget', label: 'Budget', icon: PieChart },
+  { href: '/reports', label: 'Laporan', icon: BarChart3 },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -216,7 +218,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         aria-label="Navigasi bawah"
         className="lg:hidden fixed bottom-4 inset-x-4 z-30 max-w-md mx-auto"
       >
-        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-[#2B2B3D] bg-[#15151E]/90 backdrop-blur-xl p-1.5 shadow-2xl shadow-black/70">
+        <div className="grid grid-cols-5 gap-1 rounded-2xl border border-[#2B2B3D] bg-[#15151E]/90 backdrop-blur-xl p-1.5 shadow-2xl shadow-black/70">
           {NAV_ITEMS.map((item) => {
             const active =
               item.href === '/' ? pathname === '/' : pathname.startsWith(item.href);
@@ -225,14 +227,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[11px] font-medium transition ${
+                className={`min-w-0 flex flex-col items-center justify-center gap-1 rounded-xl py-2 px-1 text-[10px] sm:text-[11px] font-medium transition ${
                   active
                     ? 'bg-violet-600/25 text-violet-200'
                     : 'text-[#8C8CA3] hover:text-white'
                 }`}
               >
-                <Icon className={`w-4 h-4 ${active ? 'text-violet-300' : ''}`} />
-                <span>{item.label}</span>
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-violet-300' : ''}`} />
+                <span className="truncate max-w-full">{item.label}</span>
               </Link>
             );
           })}

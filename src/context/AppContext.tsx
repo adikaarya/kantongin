@@ -39,6 +39,18 @@ interface AppContextValue {
   // Demo mutations (strictly local state, never touch Supabase)
   setDemoBudgetCycleStartDay: (startDay: BudgetCycleStartDay) => void;
   updateDemoTransactionStatus: (id: string, status: TransactionStatus) => void;
+  updateDemoTransaction: (
+    id: string,
+    updates: {
+      title: string;
+      amount: number;
+      type: TransactionType;
+      wallet_id: string;
+      destination_wallet_id: string | null;
+      category_id: string | null;
+      transaction_date: string;
+    }
+  ) => void;
   deleteDemoTransaction: (id: string) => void;
   addDemoTransaction: (payload: {
     title: string;
@@ -324,6 +336,46 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ),
       };
       persistDemo(next);
+    },
+    [demoState, persistDemo]
+  );
+
+  const updateDemoTransaction = useCallback(
+    (
+      id: string,
+      updates: {
+        title: string;
+        amount: number;
+        type: TransactionType;
+        wallet_id: string;
+        destination_wallet_id: string | null;
+        category_id: string | null;
+        transaction_date: string;
+      }
+    ) => {
+      const transactions = demoState.transactions
+        .map((tx) =>
+          tx.id === id
+            ? {
+                ...tx,
+                title: updates.title.trim(),
+                amount: Math.round(updates.amount),
+                type: updates.type,
+                wallet_id: updates.wallet_id,
+                destination_wallet_id:
+                  updates.type === 'transfer' ? updates.destination_wallet_id : null,
+                category_id: updates.category_id,
+                transaction_date: updates.transaction_date,
+              }
+            : tx
+        )
+        .sort((a, b) => {
+          if (a.transaction_date !== b.transaction_date) {
+            return b.transaction_date.localeCompare(a.transaction_date);
+          }
+          return b.id.localeCompare(a.id);
+        });
+      persistDemo({ ...demoState, transactions });
     },
     [demoState, persistDemo]
   );
@@ -700,6 +752,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         logout,
         setDemoBudgetCycleStartDay,
         updateDemoTransactionStatus,
+        updateDemoTransaction,
         deleteDemoTransaction,
         addDemoTransaction,
         updateDemoWallet,

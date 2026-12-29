@@ -535,6 +535,41 @@ function applyDebtRepaymentAndAmbiguityGuards(params: {
   return { draft: next, ambiguity };
 }
 
+async function generateGeminiJsonWithRetry(
+  ai: GoogleGenAI,
+  params: Omit<Parameters<typeof ai.models.generateContent>[0], 'model'>
+) {
+  const MAX_RETRIES = 2;
+  const RETRY_DELAY_MS = 1000;
+
+  let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      response = await ai.models.generateContent({
+        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+        ...params,
+      });
+      break;
+    } catch (err) {
+      const canRetry = attempt < MAX_RETRIES && isTransientGeminiError(err);
+      if (!canRetry) {
+        throw err;
+      }
+      console.warn(
+        `Gemini API transient error (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying in ${RETRY_DELAY_MS}ms:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      await sleep(RETRY_DELAY_MS);
+    }
+  }
+
+  if (!response) {
+    throw new Error('Respons AI kosong saat memproses permintaan.');
+  }
+
+  return response;
+}
+
 export async function routeTelegramMessageWithGemini(
   text: string,
   wallets: Wallet[],
@@ -641,97 +676,73 @@ Aturan konversi angka Indonesia:
 Pesan pengguna:
 "${text}"`;
 
-  const MAX_RETRIES = 2;
-  const RETRY_DELAY_MS = 1000;
-
-  let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      response = await ai.models.generateContent({
-        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
+  const response = await generateGeminiJsonWithRetry(ai, {
+    contents: prompt,
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          intent: {
+            type: Type.STRING,
+            enum: [
+              'log_transaction',
+              'revise_pending',
+              'update_budget',
+              'create_category',
+              'delete_category',
+              'delete_transaction',
+              'reconcile_wallet',
+              'create_installment',
+            ],
+          },
+          title: { type: Type.STRING, nullable: true },
+          amount: { type: Type.NUMBER, nullable: true },
+          transaction_type: {
+            type: Type.STRING,
+            enum: ['expense', 'income', 'transfer'],
+            nullable: true,
+          },
+          wallet_name: { type: Type.STRING, nullable: true },
+          destination_wallet_name: { type: Type.STRING, nullable: true },
+          category_name: { type: Type.STRING, nullable: true },
+          transaction_date: { type: Type.STRING, nullable: true },
+          ai_note: { type: Type.STRING, nullable: true },
+          budget_limit: { type: Type.NUMBER, nullable: true },
+          bucket: {
+            type: Type.STRING,
+            enum: ['kebutuhan', 'keinginan', 'tabungan'],
+            nullable: true,
+          },
+          icon: { type: Type.STRING, nullable: true },
+          target_balance: { type: Type.NUMBER, nullable: true },
+          matched_transaction_id: { type: Type.STRING, nullable: true },
+          transaction_query: { type: Type.STRING, nullable: true },
+          delete_latest: { type: Type.BOOLEAN, nullable: true },
+          total_amount: { type: Type.NUMBER, nullable: true },
+          monthly_amount: { type: Type.NUMBER, nullable: true },
+          total_months: { type: Type.NUMBER, nullable: true },
+          paid_months: { type: Type.NUMBER, nullable: true },
+          due_day: { type: Type.NUMBER, nullable: true },
+          notes: { type: Type.STRING, nullable: true },
+          ambiguity: {
             type: Type.OBJECT,
+            nullable: true,
             properties: {
-              intent: {
-                type: Type.STRING,
-                enum: [
-                  'log_transaction',
-                  'revise_pending',
-                  'update_budget',
-                  'create_category',
-                  'delete_category',
-                  'delete_transaction',
-                  'reconcile_wallet',
-                  'create_installment',
-                ],
-              },
-              title: { type: Type.STRING, nullable: true },
-              amount: { type: Type.NUMBER, nullable: true },
-              transaction_type: {
-                type: Type.STRING,
-                enum: ['expense', 'income', 'transfer'],
-                nullable: true,
-              },
-              wallet_name: { type: Type.STRING, nullable: true },
-              destination_wallet_name: { type: Type.STRING, nullable: true },
-              category_name: { type: Type.STRING, nullable: true },
-              transaction_date: { type: Type.STRING, nullable: true },
-              ai_note: { type: Type.STRING, nullable: true },
-              budget_limit: { type: Type.NUMBER, nullable: true },
-              bucket: {
-                type: Type.STRING,
-                enum: ['kebutuhan', 'keinginan', 'tabungan'],
-                nullable: true,
-              },
-              icon: { type: Type.STRING, nullable: true },
-              target_balance: { type: Type.NUMBER, nullable: true },
-              matched_transaction_id: { type: Type.STRING, nullable: true },
-              transaction_query: { type: Type.STRING, nullable: true },
-              delete_latest: { type: Type.BOOLEAN, nullable: true },
-              total_amount: { type: Type.NUMBER, nullable: true },
-              monthly_amount: { type: Type.NUMBER, nullable: true },
-              total_months: { type: Type.NUMBER, nullable: true },
-              paid_months: { type: Type.NUMBER, nullable: true },
-              due_day: { type: Type.NUMBER, nullable: true },
-              notes: { type: Type.STRING, nullable: true },
-              ambiguity: {
-                type: Type.OBJECT,
-                nullable: true,
-                properties: {
-                  is_ambiguous: { type: Type.BOOLEAN },
-                  field: { type: Type.STRING, enum: ['wallet', 'destination_wallet'] },
-                  question: { type: Type.STRING },
-                  options: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                },
+              is_ambiguous: { type: Type.BOOLEAN },
+              field: { type: Type.STRING, enum: ['wallet', 'destination_wallet'] },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
               },
             },
-            required: ['intent'],
           },
         },
-      });
-      break;
-    } catch (err) {
-      const canRetry = attempt < MAX_RETRIES && isTransientGeminiError(err);
-      if (!canRetry) {
-        throw err;
-      }
-      console.warn(
-        `Gemini API transient error (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying in ${RETRY_DELAY_MS}ms:`,
-        err instanceof Error ? err.message : String(err)
-      );
-      await sleep(RETRY_DELAY_MS);
-    }
-  }
-
-  if (!response) {
-    throw new Error('Respons AI kosong saat memproses pesan.');
-  }
+        required: ['intent'],
+      },
+    },
+  });
 
   const rawText = response.text?.trim();
   if (!rawText) {
@@ -1038,5 +1049,207 @@ Pesan pengguna:
     intent: 'log_transaction',
     transaction: guarded.draft,
     ambiguity: guarded.ambiguity,
+  };
+}
+
+interface RawReceiptResponse {
+  title?: string | null;
+  amount?: number | null;
+  transaction_type?: string | null;
+  wallet_name?: string | null;
+  destination_wallet_name?: string | null;
+  category_name?: string | null;
+  transaction_date?: string | null;
+  ai_note?: string | null;
+  ambiguity?: RawAmbiguity | null;
+}
+
+export async function parseReceiptImageWithGemini(params: {
+  base64: string;
+  mimeType: string;
+  caption?: string | null;
+  wallets: Wallet[];
+  categories: Category[];
+}): Promise<{ transaction: MatchedTransactionDraft; ambiguity: AmbiguityPrompt | null }> {
+  const { base64, mimeType, caption, wallets, categories } = params;
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY belum dikonfigurasi.');
+  }
+
+  const fallbackWallet = wallets[0];
+  if (!fallbackWallet) {
+    throw new Error('Belum ada dompet di database Supabase.');
+  }
+
+  const today = getJakartaDateString();
+  const walletNames = wallets.map((w) => `${w.name} (${w.type})`).join(', ');
+  const categoryNames = categories.map((c) => `${c.name} [${c.bucket}]`).join(', ');
+  const cleanCaption = (caption ?? '').trim();
+
+  const prompt = `Kamu adalah asisten OCR keuangan pribadi berbahasa Indonesia untuk aplikasi "Kantongin".
+Tanggal hari ini (Asia/Jakarta): ${today}
+
+Tugasmu: Baca foto struk belanja, nota, bukti transfer, atau screenshot pembayaran (QRIS/e-wallet/mobile banking) yang dilampirkan, lalu ekstrak data transaksi dalam format JSON sesuai skema.
+
+${cleanCaption ? `Caption tambahan dari pengguna:\n"${cleanCaption}"` : '(Tidak ada caption tambahan dari pengguna.)'}
+
+ATURAN EKSTRAKSI (WAJIB):
+1. "title": Nama merchant/toko + ringkasan singkat (contoh: "Indomaret - Snack & Minuman", "Kopi Tuku", "Transfer ke BCA"). Maksimal 80 karakter.
+2. "amount": Total akhir yang benar-benar dibayar dalam Rupiah (bilangan bulat, tanpa titik/koma).
+   - Cari: Grand Total, Total Bayar, Total Pembayaran, Total Belanja, Total Tagihan, atau Nominal Transfer.
+   - ABAIKAN: subtotal sebelum diskon/pajak, nominal diskon saja, uang Tunai/Cash yang diserahkan, dan Kembalian/Change.
+   - Jika tidak terbaca sama sekali, isi 0.
+3. "transaction_type":
+   - "expense" untuk struk belanja, makanan, QRIS merchant, langganan, dll.
+   - "income" untuk bukti uang masuk / transfer diterima / gaji masuk.
+   - "transfer" untuk transfer antar dompet sendiri atau pembayaran tagihan Kartu Kredit / SPayLater.
+4. "wallet_name":
+   - Deteksi dari branding screenshot / metode pembayaran pada struk (m-BCA / myBCA -> "BCA", Blu -> "Blu", GoPay -> "GoPay", ShopeePay -> "ShopeePay", SPayLater -> "SPayLater", Kartu Kredit / Visa / Mastercard -> "Kartu Kredit") atau dari caption.
+   - Jika metode bayar di struk hanya tertulis umum (misal tunai tanpa info dompet, atau logo tidak jelas) dan TIDAK disebut di caption, biarkan null.
+   - Jika caption atau struk hanya menulis ambigu "spay" / "shopee" tanpa jelas ShopeePay atau SPayLater, JANGAN menebak! Set ambiguity.
+5. "destination_wallet_name": Isi hanya jika "transaction_type" = "transfer" (contoh: bayar tagihan SPayLater / Kartu Kredit, atau transfer ke Blu/GoPay/BCA).
+6. "category_name": Pilih kategori paling cocok dari daftar kategori di bawah. Untuk "transfer", isi null.
+7. "transaction_date": Format YYYY-MM-DD jika tanggal terlihat jelas pada struk/screenshot. Jika tidak jelas atau tidak ada, gunakan "${today}".
+8. "ai_note": Ringkasan singkat berbahasa Indonesia tentang apa yang terbaca dari struk/screenshot (misal daftar item utama, merchant, atau metode bayar yang terdeteksi).
+
+ATURAN AMBIGUITAS:
+- Jika pengguna atau struk hanya menyebut "spay" atau "shopee" tanpa jelas ShopeePay atau SPayLater:
+  Set ambiguity = { is_ambiguous: true, field: "wallet" (atau "destination_wallet"), question: "Kamu maksud ShopeePay atau SPayLater?", options: ["ShopeePay", "SPayLater"] }.
+- Jika dompet sumber pembayaran tidak terlihat di struk dan tidak disebutkan di caption:
+  Set ambiguity = { is_ambiguous: true, field: "wallet", question: "Dompet pembayaran tidak terlihat jelas di struk. Dibayar pakai dompet mana?", options: [<daftar nama dompet>] }.
+- Jika sudah jelas, set ambiguity = { is_ambiguous: false, field: "wallet", question: "", options: [] }.
+
+Daftar Dompet yang tersedia:
+${walletNames}
+
+Daftar Kategori yang tersedia:
+${categoryNames}`;
+
+  const ai = new GoogleGenAI({ apiKey });
+  const response = await generateGeminiJsonWithRetry(ai, {
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            inlineData: {
+              mimeType,
+              data: base64,
+            },
+          },
+          { text: prompt },
+        ],
+      },
+    ],
+    config: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          amount: { type: Type.NUMBER },
+          transaction_type: {
+            type: Type.STRING,
+            enum: ['expense', 'income', 'transfer'],
+          },
+          wallet_name: { type: Type.STRING, nullable: true },
+          destination_wallet_name: { type: Type.STRING, nullable: true },
+          category_name: { type: Type.STRING, nullable: true },
+          transaction_date: { type: Type.STRING, nullable: true },
+          ai_note: { type: Type.STRING, nullable: true },
+          ambiguity: {
+            type: Type.OBJECT,
+            nullable: true,
+            properties: {
+              is_ambiguous: { type: Type.BOOLEAN },
+              field: { type: Type.STRING, enum: ['wallet', 'destination_wallet'] },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+          },
+        },
+        required: ['title', 'amount', 'transaction_type'],
+      },
+    },
+  });
+
+  const rawText = response.text?.trim();
+  if (!rawText) {
+    throw new Error('Respons AI kosong saat membaca foto struk.');
+  }
+
+  const parsed = JSON.parse(rawText) as RawReceiptResponse;
+  const amount = Math.max(0, Math.round(Number(parsed.amount ?? 0)));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error(
+      'Total pembayaran tidak terbaca jelas dari gambar. Pastikan angka total terlihat atau tulis nominalnya di caption.'
+    );
+  }
+
+  const txType: TransactionType =
+    parsed.transaction_type === 'income' || parsed.transaction_type === 'transfer'
+      ? parsed.transaction_type
+      : 'expense';
+
+  const validDate =
+    typeof parsed.transaction_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.transaction_date)
+      ? parsed.transaction_date
+      : today;
+
+  const exactWalletMatch = matchWalletByName(parsed.wallet_name, wallets);
+  const matchedWallet = exactWalletMatch ?? fallbackWallet;
+  const matchedDest =
+    txType === 'transfer'
+      ? matchWalletByName(parsed.destination_wallet_name, wallets)
+      : null;
+  const matchedCategory =
+    txType === 'transfer' ? null : matchCategoryByName(parsed.category_name, txType, categories);
+
+  const notes: string[] = [];
+  if (parsed.ai_note && parsed.ai_note.trim()) {
+    notes.push(parsed.ai_note.trim());
+  }
+
+  const initialDraft: MatchedTransactionDraft = {
+    title: (parsed.title ?? '').trim().slice(0, 120) || 'Transaksi Foto Struk',
+    amount,
+    type: txType,
+    wallet_id: matchedWallet.id,
+    wallet_name: matchedWallet.name,
+    destination_wallet_id: matchedDest?.id ?? null,
+    destination_wallet_name: matchedDest?.name ?? null,
+    category_id: matchedCategory?.id ?? null,
+    category_name: matchedCategory?.name ?? null,
+    transaction_date: validDate,
+    ai_note: notes.length > 0 ? notes.join(' • ') : 'Dibaca dari foto struk/bukti pembayaran',
+  };
+
+  const guarded = applyDebtRepaymentAndAmbiguityGuards({
+    text: cleanCaption,
+    draft: initialDraft,
+    wallets,
+    rawAmbiguity: parsed.ambiguity,
+    isRevision: false,
+    rawWalletName: parsed.wallet_name,
+    rawDestWalletName: parsed.destination_wallet_name,
+  });
+
+  let finalAmbiguity = guarded.ambiguity;
+  if (!finalAmbiguity && !exactWalletMatch && wallets.length >= 2) {
+    finalAmbiguity = {
+      is_ambiguous: true,
+      field: 'wallet',
+      question: 'Dompet pembayaran tidak terlihat jelas di struk. Dibayar pakai dompet mana?',
+      options: wallets.map((w) => w.name).slice(0, 6),
+    };
+  }
+
+  return {
+    transaction: guarded.draft,
+    ambiguity: finalAmbiguity,
   };
 }

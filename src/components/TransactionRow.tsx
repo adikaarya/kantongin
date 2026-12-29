@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { Bot, Check, Trash2 } from 'lucide-react';
+import { Bot, Check, Pencil, Trash2 } from 'lucide-react';
 import type { EnrichedTransaction } from '@/types/finance';
 import { CategoryGlyph } from './Icons';
 import { MoneyText } from './MoneyText';
@@ -11,6 +11,7 @@ interface TransactionRowProps {
   showDate?: boolean;
   onApprove?: (id: string) => void;
   onDiscard?: (id: string) => void;
+  onEdit?: (tx: EnrichedTransaction) => void;
   onDelete?: (id: string) => void;
 }
 
@@ -19,6 +20,7 @@ export function TransactionRow({
   showDate = false,
   onApprove,
   onDiscard,
+  onEdit,
   onDelete,
 }: TransactionRowProps) {
   const isIncome = tx.type === 'income';
@@ -126,15 +128,41 @@ export function TransactionRow({
           </div>
         )}
 
-        {!isPending && onDelete && (
+        {!isPending && (onEdit || onDelete) && (
+          <div className="flex items-center gap-0.5">
+            {onEdit && (
+              <button
+                type="button"
+                onClick={() => onEdit(tx)}
+                aria-label="Edit transaksi"
+                title="Edit transaksi"
+                className="opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 rounded-lg p-1.5 text-[#8C8CA3] hover:bg-violet-500/15 hover:text-violet-300 transition cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {onDelete && (
+              <button
+                type="button"
+                onClick={() => onDelete(tx.id)}
+                aria-label="Hapus transaksi"
+                title="Hapus transaksi"
+                className="opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 rounded-lg p-1.5 text-[#6E6E85] hover:bg-rose-500/15 hover:text-rose-300 transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+        {isPending && onEdit && (
           <button
             type="button"
-            onClick={() => onDelete(tx.id)}
-            aria-label="Hapus transaksi"
-            title="Hapus transaksi"
-            className="opacity-0 group-hover:opacity-100 focus:opacity-100 rounded-lg p-1.5 text-[#6E6E85] hover:bg-rose-500/15 hover:text-rose-300 transition cursor-pointer"
+            onClick={() => onEdit(tx)}
+            aria-label="Edit transaksi"
+            title="Edit transaksi"
+            className="rounded-lg p-1.5 text-[#8C8CA3] hover:bg-violet-500/15 hover:text-violet-300 transition cursor-pointer"
           >
-            <Trash2 className="w-3.5 h-3.5" />
+            <Pencil className="w-3.5 h-3.5" />
           </button>
         )}
       </div>

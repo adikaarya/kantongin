@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { CycleSwitcher } from '@/components/CycleSwitcher';
 import { MoneyText } from '@/components/MoneyText';
+import { MonthlyActivityCalendar } from '@/components/MonthlyActivityCalendar';
 import { PendingBanner } from '@/components/PendingBanner';
 import { TransactionRow } from '@/components/TransactionRow';
 import { useApp } from '@/context/AppContext';
@@ -136,7 +137,7 @@ export default function DashboardPage() {
         status === 'approved' ? 'Transaksi disetujui.' : 'Transaksi dibuang.',
         status === 'approved' ? 'emerald' : 'info'
       );
-      void fetchRealDashboard();
+      bumpRevision();
     } catch {
       showToast('Koneksi bermasalah saat memperbarui transaksi.', 'rose');
     }
@@ -380,6 +381,9 @@ export default function DashboardPage() {
           })}
         </div>
       </section>
+
+      {/* Monthly Activity Calendar */}
+      <MonthlyActivityCalendar todayDate={data.todayDate} />
 
       {/* 5 Recent Approved Transactions */}
       <section className="rounded-3xl surface-card p-5 sm:p-6">
