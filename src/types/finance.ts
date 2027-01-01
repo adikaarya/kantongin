@@ -188,6 +188,7 @@ export interface BotPendingAction {
   action_type: BotActionType;
   payload: Record<string, unknown>;
   status: 'pending' | 'confirmed' | 'cancelled';
+  created_at?: string;
 }
 
 export interface ReportKpiSummary {

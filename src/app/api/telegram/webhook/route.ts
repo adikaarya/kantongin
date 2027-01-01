@@ -2234,25 +2234,35 @@ export async function POST(request: Request) {
 
     // Natural language multi-intent routing via Gemini
     const fifteenMinAgoIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-    const [walletsRes, categoriesRes, recentTxRes, pendingDraftRes] = await Promise.all([
-      supabase.from('wallets').select('*').order('name', { ascending: true }),
-      supabase.from('categories').select('*').order('name', { ascending: true }),
-      supabase
-        .from('transactions')
-        .select('*')
-        .neq('status', 'discarded')
-        .order('transaction_date', { ascending: false })
-        .order('id', { ascending: false })
-        .limit(15),
-      supabase
-        .from('transactions')
-        .select('*')
-        .eq('status', 'pending')
-        .gte('created_at', fifteenMinAgoIso)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-    ]);
+    const [walletsRes, categoriesRes, recentTxRes, pendingDraftRes, pendingAmbiguityRes] =
+      await Promise.all([
+        supabase.from('wallets').select('*').order('name', { ascending: true }),
+        supabase.from('categories').select('*').order('name', { ascending: true }),
+        supabase
+          .from('transactions')
+          .select('*')
+          .neq('status', 'discarded')
+          .order('transaction_date', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(15),
+        supabase
+          .from('transactions')
+          .select('*')
+          .eq('status', 'pending')
+          .gte('created_at', fifteenMinAgoIso)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from('bot_pending_actions')
+          .select('*')
+          .eq('status', 'pending')
+          .eq('action_type', 'resolve_ambiguity')
+          .gte('created_at', fifteenMinAgoIso)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
 
     if (walletsRes.error || categoriesRes.error || recentTxRes.error) {
       await sendTelegramMessage(chatId, 'Gagal membaca data dompet/kategori/transaksi dari database.');
@@ -2276,24 +2286,127 @@ export async function POST(request: Request) {
       status: tx.status,
     }));
 
+    const txRow =
+      !pendingDraftRes.error && pendingDraftRes.data
+        ? (pendingDraftRes.data as Transaction)
+        : null;
+    const ambRow =
+      !pendingAmbiguityRes.error && pendingAmbiguityRes.data
+        ? (pendingAmbiguityRes.data as BotPendingAction)
+        : null;
+
+    const ambPayload =
+      ambRow && ambRow.payload && typeof ambRow.payload === 'object'
+        ? (ambRow.payload as Record<string, unknown>)
+        : null;
+    const rawAmbDraft =
+      ambPayload && ambPayload.draft && typeof ambPayload.draft === 'object'
+        ? (ambPayload.draft as Partial<MatchedTransactionDraft>)
+        : null;
+    const hasValidAmbDraft = Boolean(
+      ambRow &&
+        rawAmbDraft &&
+        typeof rawAmbDraft.title === 'string' &&
+        rawAmbDraft.title.trim() &&
+        Number.isFinite(Number(rawAmbDraft.amount)) &&
+        Number(rawAmbDraft.amount) > 0
+    );
+
+    const ambTime = ambRow?.created_at ? Date.parse(ambRow.created_at) : 0;
+    const txTime = txRow?.created_at ? Date.parse(txRow.created_at) : 0;
+
     let activePendingDraft: ActivePendingDraftContext | null = null;
-    if (!pendingDraftRes.error && pendingDraftRes.data) {
-      const pd = pendingDraftRes.data as Transaction;
+    let activeAmbiguityActionId: string | null = null;
+    let activeAmbiguityReviseTxId: string | null = null;
+    let activeAmbiguityRawInput: string | null = null;
+
+    if (hasValidAmbDraft && ambRow && ambPayload && rawAmbDraft && (!txRow || ambTime >= txTime)) {
+      const draftType =
+        rawAmbDraft.type === 'income' || rawAmbDraft.type === 'transfer'
+          ? rawAmbDraft.type
+          : 'expense';
+      const draftWalletId =
+        typeof rawAmbDraft.wallet_id === 'string' && rawAmbDraft.wallet_id
+          ? rawAmbDraft.wallet_id
+          : (wallets[0]?.id ?? '');
+      const draftWalletName =
+        typeof rawAmbDraft.wallet_name === 'string' && rawAmbDraft.wallet_name
+          ? rawAmbDraft.wallet_name
+          : (walletMap.get(draftWalletId) ?? 'Dompet');
+      const draftDestId =
+        typeof rawAmbDraft.destination_wallet_id === 'string' && rawAmbDraft.destination_wallet_id
+          ? rawAmbDraft.destination_wallet_id
+          : null;
+      const draftDestName =
+        typeof rawAmbDraft.destination_wallet_name === 'string' &&
+        rawAmbDraft.destination_wallet_name
+          ? rawAmbDraft.destination_wallet_name
+          : draftDestId
+            ? (walletMap.get(draftDestId) ?? null)
+            : null;
+      const draftCatId =
+        typeof rawAmbDraft.category_id === 'string' && rawAmbDraft.category_id
+          ? rawAmbDraft.category_id
+          : null;
+      const draftCatName =
+        typeof rawAmbDraft.category_name === 'string' && rawAmbDraft.category_name
+          ? rawAmbDraft.category_name
+          : draftCatId
+            ? (categoryMap.get(draftCatId) ?? null)
+            : null;
+      const draftDate =
+        typeof rawAmbDraft.transaction_date === 'string' &&
+        /^\d{4}-\d{2}-\d{2}$/.test(rawAmbDraft.transaction_date)
+          ? rawAmbDraft.transaction_date
+          : getJakartaDateString();
+
+      activeAmbiguityActionId = ambRow.id;
+      activeAmbiguityReviseTxId =
+        typeof ambPayload.revise_transaction_id === 'string' && ambPayload.revise_transaction_id
+          ? ambPayload.revise_transaction_id
+          : null;
+      activeAmbiguityRawInput =
+        typeof ambPayload.raw_input === 'string' ? ambPayload.raw_input : null;
+
       activePendingDraft = {
-        id: pd.id,
-        title: pd.title,
-        amount: Number(pd.amount),
-        type: pd.type,
-        wallet_id: pd.wallet_id,
-        wallet_name: walletMap.get(pd.wallet_id) ?? 'Dompet',
-        destination_wallet_id: pd.destination_wallet_id,
-        destination_wallet_name: pd.destination_wallet_id
-          ? (walletMap.get(pd.destination_wallet_id) ?? null)
+        id: activeAmbiguityReviseTxId ?? ambRow.id,
+        title: String(rawAmbDraft.title).trim(),
+        amount: Number(rawAmbDraft.amount),
+        type: draftType,
+        wallet_id: draftWalletId,
+        wallet_name: draftWalletName,
+        destination_wallet_id: draftDestId,
+        destination_wallet_name: draftDestName,
+        category_id: draftCatId,
+        category_name: draftCatName,
+        transaction_date: draftDate,
+        ai_note: typeof rawAmbDraft.ai_note === 'string' ? rawAmbDraft.ai_note : null,
+        source_kind: 'resolve_ambiguity',
+        pending_action_id: ambRow.id,
+        ambiguity_question:
+          typeof ambPayload.question === 'string' ? ambPayload.question : null,
+        ambiguity_options: Array.isArray(ambPayload.options)
+          ? ambPayload.options.map(String)
           : null,
-        category_id: pd.category_id,
-        category_name: pd.category_id ? (categoryMap.get(pd.category_id) ?? null) : null,
-        transaction_date: pd.transaction_date,
-        ai_note: pd.ai_note,
+        raw_input: activeAmbiguityRawInput,
+      };
+    } else if (txRow) {
+      activePendingDraft = {
+        id: txRow.id,
+        title: txRow.title,
+        amount: Number(txRow.amount),
+        type: txRow.type,
+        wallet_id: txRow.wallet_id,
+        wallet_name: walletMap.get(txRow.wallet_id) ?? 'Dompet',
+        destination_wallet_id: txRow.destination_wallet_id,
+        destination_wallet_name: txRow.destination_wallet_id
+          ? (walletMap.get(txRow.destination_wallet_id) ?? null)
+          : null,
+        category_id: txRow.category_id,
+        category_name: txRow.category_id ? (categoryMap.get(txRow.category_id) ?? null) : null,
+        transaction_date: txRow.transaction_date,
+        ai_note: txRow.ai_note,
+        source_kind: 'transaction',
       };
     }
 
@@ -2361,31 +2474,84 @@ export async function POST(request: Request) {
     // Intent 2: revise_pending
     if (routed.intent === 'revise_pending') {
       const revised = routed.transaction;
+
+      if (activeAmbiguityActionId) {
+        await supabase
+          .from('bot_pending_actions')
+          .update({ status: 'cancelled' })
+          .eq('id', activeAmbiguityActionId);
+      }
+
       if (routed.ambiguity && routed.ambiguity.is_ambiguous) {
         await sendAmbiguityPrompt({
           supabase,
           chatId,
           ambiguity: routed.ambiguity,
           draft: revised,
-          rawInput: text,
-          reviseTransactionId: routed.transaction_id,
+          rawInput: activeAmbiguityActionId ? activeAmbiguityRawInput || text : text,
+          reviseTransactionId: activeAmbiguityActionId
+            ? activeAmbiguityReviseTxId
+            : routed.transaction_id,
         });
         return NextResponse.json({ ok: true });
       }
 
+      const finalRevised =
+        revised.type === 'transfer' &&
+        (!revised.destination_wallet_id || revised.destination_wallet_id === revised.wallet_id)
+          ? downgradeInvalidTransferToExpense(revised, categories)
+          : revised;
+
+      if (activeAmbiguityActionId && !activeAmbiguityReviseTxId) {
+        const { data: inserted, error: insertError } = await supabase
+          .from('transactions')
+          .insert({
+            title: finalRevised.title,
+            amount: finalRevised.amount,
+            type: finalRevised.type,
+            wallet_id: finalRevised.wallet_id,
+            destination_wallet_id: finalRevised.destination_wallet_id,
+            category_id: finalRevised.category_id,
+            transaction_date: finalRevised.transaction_date,
+            status: 'pending',
+            source: 'telegram',
+            raw_input: activeAmbiguityRawInput
+              ? `${activeAmbiguityRawInput} | Revisi: ${text}`
+              : text,
+            ai_note: finalRevised.ai_note,
+          })
+          .select('id')
+          .single();
+
+        if (insertError || !inserted) {
+          await sendTelegramMessage(
+            chatId,
+            `Gagal menyimpan draf transaksi: ${escapeHtml(insertError?.message ?? 'Unknown error')}`
+          );
+          return NextResponse.json({ ok: true });
+        }
+
+        const cardHtml = formatTransactionDraftCard(finalRevised, '🧾 Draf Transaksi Terdeteksi');
+        await sendTelegramMessage(chatId, cardHtml, {
+          reply_markup: buildPendingTransactionKeyboard(String(inserted.id)),
+        });
+        return NextResponse.json({ ok: true });
+      }
+
+      const targetTxId = activeAmbiguityReviseTxId ?? routed.transaction_id;
       const { error: updErr } = await supabase
         .from('transactions')
         .update({
-          title: revised.title,
-          amount: revised.amount,
-          type: revised.type,
-          wallet_id: revised.wallet_id,
-          destination_wallet_id: revised.destination_wallet_id,
-          category_id: revised.category_id,
-          transaction_date: revised.transaction_date,
-          ai_note: revised.ai_note,
+          title: finalRevised.title,
+          amount: finalRevised.amount,
+          type: finalRevised.type,
+          wallet_id: finalRevised.wallet_id,
+          destination_wallet_id: finalRevised.destination_wallet_id,
+          category_id: finalRevised.category_id,
+          transaction_date: finalRevised.transaction_date,
+          ai_note: finalRevised.ai_note,
         })
-        .eq('id', routed.transaction_id);
+        .eq('id', targetTxId);
 
       if (updErr) {
         await sendTelegramMessage(
@@ -2395,9 +2561,9 @@ export async function POST(request: Request) {
         return NextResponse.json({ ok: true });
       }
 
-      const cardHtml = formatTransactionDraftCard(revised, '✏️ Draf Transaksi Diperbarui');
+      const cardHtml = formatTransactionDraftCard(finalRevised, '✏️ Draf Transaksi Diperbarui');
       await sendTelegramMessage(chatId, cardHtml, {
-        reply_markup: buildPendingTransactionKeyboard(routed.transaction_id),
+        reply_markup: buildPendingTransactionKeyboard(targetTxId),
       });
       return NextResponse.json({ ok: true });
     }

@@ -58,6 +58,11 @@ export interface ActivePendingDraftContext {
   category_name: string | null;
   transaction_date: string;
   ai_note: string | null;
+  source_kind?: 'transaction' | 'resolve_ambiguity';
+  pending_action_id?: string | null;
+  ambiguity_question?: string | null;
+  ambiguity_options?: string[] | null;
+  raw_input?: string | null;
 }
 
 export interface AmbiguityPrompt {
@@ -215,14 +220,134 @@ export function isAmbiguousShopeeText(input: string | null | undefined): boolean
   return /\b(spay|shopee)\b/.test(lower);
 }
 
-function mentionsDebtRepayment(text: string): boolean {
-  return /\b(bayar|lunasi|pelunasan|cicil|tagihan|setor)\b/i.test(text);
-}
+const CREDIT_WALLET_PATTERN =
+  '(?:spaylater|spay\\s+later|paylater|pay\\s+later|spl|kartu\\s+kredit|credit\\s+card|cc|kredit)';
 
 function mentionsCreditWallet(text: string): boolean {
-  return /\b(spaylater|spay\s+later|paylater|pay\s+later|spl|kartu\s+kredit|credit\s+card|cc|kredit)\b/i.test(
-    text
+  return new RegExp(`\\b${CREDIT_WALLET_PATTERN}\\b`, 'i').test(text);
+}
+
+function matchCreditWalletFromText(text: string, wallets: Wallet[]): Wallet | null {
+  const lower = text.toLowerCase();
+  if (/\b(spaylater|spay\s+later|paylater|pay\s+later|spl)\b/.test(lower)) {
+    const paylater = wallets.find(
+      (w) => w.type === 'paylater' || w.name.toLowerCase().includes('spaylater')
+    );
+    if (paylater) return paylater;
+  }
+  if (/\b(kartu\s+kredit|credit\s+card|cc|kredit)\b/.test(lower)) {
+    const cc = wallets.find(
+      (w) => w.type === 'credit_card' || w.name.toLowerCase().includes('kartu kredit')
+    );
+    if (cc) return cc;
+  }
+  return (
+    wallets.find(
+      (w) =>
+        (w.type === 'credit_card' || w.type === 'paylater') &&
+        lower.includes(w.name.toLowerCase())
+    ) ?? null
   );
+}
+
+function isPayingWithCreditCard(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  if (
+    /\b(bukan|tidak|tdk|gak|ga|nggak|engga|enggak)\s+(?:bayar\s+|pembayaran\s+)?(tagihan|bill|hutang|utang|pelunasan|cicilan)\b/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+
+  const instrumentPattern = new RegExp(
+    `\\b(dengan|dgn|dg|pakai|pake|pakek|pke|pk|menggunakan|via|lewat|gesek|swipe)\\s+${CREDIT_WALLET_PATTERN}\\b`,
+    'i'
+  );
+  if (instrumentPattern.test(trimmed)) {
+    return true;
+  }
+
+  const hasExplicitBillWord = /\b(tagihan|bill|hutang|utang|lunasi|lunasin|pelunasan|billing|statement)\b/i.test(
+    trimmed
+  );
+  const hasPurchaseVerb = /\b(beli|pembelian|belanja|jajan|makan|ngopi|kopi|pesan|order|checkout|langganan|tiket|hotel|bensin|parkir)\b/i.test(
+    trimmed
+  );
+  if (!hasExplicitBillWord && hasPurchaseVerb && mentionsCreditWallet(trimmed)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isExplicitCreditBillRepayment(
+  text: string,
+  options: { isReceipt?: boolean; wallets: Wallet[] }
+): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || !mentionsCreditWallet(trimmed) || isPayingWithCreditCard(trimmed)) {
+    return false;
+  }
+
+  const explicitBillPatterns = [
+    new RegExp(
+      `\\b(tagihan|bill|hutang|utang|billing|statement)\\s+(?:dari\\s+|untuk\\s+)?${CREDIT_WALLET_PATTERN}\\b`,
+      'i'
+    ),
+    new RegExp(`\\b${CREDIT_WALLET_PATTERN}\\s+(?:tagihan|bill|hutang|utang)\\b`, 'i'),
+    new RegExp(
+      `\\b(lunasi|lunasin|pelunasan|setor)\\s+(?:tagihan\\s+|hutang\\s+|utang\\s+|bill\\s+)?${CREDIT_WALLET_PATTERN}\\b`,
+      'i'
+    ),
+    new RegExp(
+      `\\b(bayar|pembayaran|cicil)\\s+(?:tagihan|bill|hutang|utang)\\s+(?:dari\\s+|untuk\\s+)?${CREDIT_WALLET_PATTERN}\\b`,
+      'i'
+    ),
+  ];
+
+  if (explicitBillPatterns.some((re) => re.test(trimmed))) {
+    return true;
+  }
+
+  // Do not force merchant receipts with loose captions like "bayar cc" into bill-repayment transfers
+  if (options.isReceipt) {
+    return false;
+  }
+
+  const standalonePayPattern = new RegExp(
+    `\\b(bayar|pembayaran)\\s+(?:ke\\s+|untuk\\s+)?${CREDIT_WALLET_PATTERN}\\b`,
+    'i'
+  );
+  if (!standalonePayPattern.test(trimmed)) {
+    return false;
+  }
+
+  let remainder = trimmed.toLowerCase();
+  remainder = remainder.replace(new RegExp(`\\b${CREDIT_WALLET_PATTERN}\\b`, 'gi'), ' ');
+
+  const walletTerms = [
+    ...options.wallets.map((w) => w.name.toLowerCase()),
+    ...LIQUID_WALLET_KEYWORDS,
+  ].sort((a, b) => b.length - a.length);
+  for (const term of walletTerms) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    remainder = remainder.replace(new RegExp(`\\b${escaped}\\b`, 'gi'), ' ');
+  }
+
+  remainder = remainder.replace(
+    /\b(?:rp\.?\s*)?\d+(?:[.,]\d+)*(?:\s*(?:k|rb|ribu|jt|juta))?\b/gi,
+    ' '
+  );
+  remainder = remainder.replace(
+    /\b(bayar|pembayaran|ke|untuk|dari|pakai|pake|pakek|pke|pk|dengan|dgn|dg|menggunakan|via|lewat|hari|ini|kemarin|lusa|bulan|tgl|tanggal|sebesar|senilai|total|nya|dong|ya|aja|dulu|full|minimum|min|sebagian|januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|jan|feb|mar|apr|jun|jul|agu|agt|sep|okt|nov|des)\b/gi,
+    ' '
+  );
+  remainder = remainder.replace(/[^a-z0-9]+/gi, '').trim();
+
+  return remainder.length === 0;
 }
 
 function mentionsAnyLiquidWallet(text: string, wallets: Wallet[]): boolean {
@@ -416,24 +541,66 @@ function applyDebtRepaymentAndAmbiguityGuards(params: {
   text: string;
   draft: MatchedTransactionDraft;
   wallets: Wallet[];
+  categories: Category[];
   rawAmbiguity: RawAmbiguity | null | undefined;
   isRevision: boolean;
+  isReceipt?: boolean;
   rawWalletName?: string | null;
   rawDestWalletName?: string | null;
 }): { draft: MatchedTransactionDraft; ambiguity: AmbiguityPrompt | null } {
-  const { text, draft, wallets, rawAmbiguity, isRevision, rawWalletName, rawDestWalletName } =
-    params;
+  const {
+    text,
+    draft,
+    wallets,
+    categories,
+    rawAmbiguity,
+    isRevision,
+    isReceipt = false,
+    rawWalletName,
+    rawDestWalletName,
+  } = params;
 
   const next = { ...draft };
-  const notes: string[] = next.ai_note ? [next.ai_note] : [];
+  let notes: string[] = next.ai_note ? [next.ai_note] : [];
+  const payingWithCredit = isPayingWithCreditCard(text);
 
-  // 1. Debt / Bill Repayment rule: always transfer from bank/liquid -> CC/PayLater
   const creditWalletFromDest = next.destination_wallet_id
     ? wallets.find((w) => w.id === next.destination_wallet_id)
     : null;
   const creditWalletFromSource = wallets.find((w) => w.id === next.wallet_id);
 
-  if (mentionsDebtRepayment(text) && mentionsCreditWallet(text)) {
+  // 1A. Spending WITH CC/PayLater protection: never treat as bill-repayment transfer
+  if (payingWithCredit && next.type === 'transfer') {
+    const creditWallet =
+      (creditWalletFromDest &&
+      (creditWalletFromDest.type === 'credit_card' || creditWalletFromDest.type === 'paylater')
+        ? creditWalletFromDest
+        : null) ??
+      matchCreditWalletFromText(text, wallets) ??
+      (creditWalletFromSource &&
+      (creditWalletFromSource.type === 'credit_card' || creditWalletFromSource.type === 'paylater')
+        ? creditWalletFromSource
+        : null);
+
+    if (creditWallet) {
+      next.type = 'expense';
+      next.wallet_id = creditWallet.id;
+      next.wallet_name = creditWallet.name;
+      next.destination_wallet_id = null;
+      next.destination_wallet_name = null;
+
+      if (!next.category_id) {
+        const matchedCat = matchCategoryByName(next.category_name || next.title, 'expense', categories);
+        next.category_id = matchedCat?.id ?? null;
+        next.category_name = matchedCat?.name ?? null;
+      }
+
+      notes = notes.filter((n) => !n.toLowerCase().includes('pembayaran tagihan'));
+    }
+  }
+
+  // 1B. Explicit Debt / Bill Repayment rule: always transfer from bank/liquid -> CC/PayLater
+  if (!payingWithCredit && isExplicitCreditBillRepayment(text, { isReceipt, wallets })) {
     const targetCredit =
       creditWalletFromDest &&
       (creditWalletFromDest.type === 'credit_card' || creditWalletFromDest.type === 'paylater')
@@ -442,11 +609,7 @@ function applyDebtRepaymentAndAmbiguityGuards(params: {
             (creditWalletFromSource.type === 'credit_card' ||
               creditWalletFromSource.type === 'paylater')
           ? creditWalletFromSource
-          : wallets.find(
-              (w) =>
-                (w.type === 'credit_card' || w.type === 'paylater') &&
-                text.toLowerCase().includes(w.name.toLowerCase())
-            ) ?? null;
+          : matchCreditWalletFromText(text, wallets);
 
     if (targetCredit) {
       next.type = 'transfer';
@@ -475,6 +638,21 @@ function applyDebtRepaymentAndAmbiguityGuards(params: {
 
   // 2. Start from Gemini's explicit ambiguity prompt (if any)
   let ambiguity = normalizeAmbiguity(rawAmbiguity, wallets);
+  const sourceIsCredit = wallets.some(
+    (w) => w.id === next.wallet_id && (w.type === 'credit_card' || w.type === 'paylater')
+  );
+  if (ambiguity && !isAmbiguousShopeeText(text) && !isAmbiguousShopeeText(rawWalletName)) {
+    if (payingWithCredit && next.type === 'expense' && sourceIsCredit) {
+      ambiguity = null;
+    } else if (
+      isReceipt &&
+      next.type === 'expense' &&
+      sourceIsCredit &&
+      /tagihan|dibayar dari dompet mana/i.test(ambiguity.question)
+    ) {
+      ambiguity = null;
+    }
+  }
 
   // 3. Deterministic safeguard: bare "spay" or "shopee" MUST ask ShopeePay vs SPayLater
   const shopeeOptions = findShopeeAmbiguityOptions(wallets);
@@ -514,6 +692,7 @@ function applyDebtRepaymentAndAmbiguityGuards(params: {
   if (
     !ambiguity &&
     !isRevision &&
+    !payingWithCredit &&
     isCreditTransfer &&
     !mentionsAnyLiquidWallet(text, wallets)
   ) {
@@ -595,6 +774,19 @@ export async function routeTelegramMessageWithGemini(
           .join('\n')
       : '(belum ada transaksi)';
 
+  const ambiguityMetaText =
+    activePendingDraft?.source_kind === 'resolve_ambiguity'
+      ? `\n- sumber: klarifikasi ambiguitas bot sebelumnya${
+          activePendingDraft.ambiguity_question
+            ? `\n- pertanyaan_bot: "${activePendingDraft.ambiguity_question}"`
+            : ''
+        }${
+          activePendingDraft.ambiguity_options?.length
+            ? `\n- opsi_bot: ${activePendingDraft.ambiguity_options.map((o) => `"${o}"`).join(', ')}`
+            : ''
+        }${activePendingDraft.raw_input ? `\n- input_awal: "${activePendingDraft.raw_input}"` : ''}`
+      : '';
+
   const pendingDraftText = activePendingDraft
     ? `ADA DRAF PENDING AKTIF (< 15 menit terakhir):
 - id: "${activePendingDraft.id}"
@@ -604,9 +796,10 @@ export async function routeTelegramMessageWithGemini(
 - dompet_sumber: "${activePendingDraft.wallet_name}"
 - dompet_tujuan: ${activePendingDraft.destination_wallet_name ? `"${activePendingDraft.destination_wallet_name}"` : 'null'}
 - kategori: ${activePendingDraft.category_name ? `"${activePendingDraft.category_name}"` : 'null'}
-- tanggal: ${activePendingDraft.transaction_date}
+- tanggal: ${activePendingDraft.transaction_date}${ambiguityMetaText}
 
-Jika pesan pengguna terlihat seperti KOREKSI/REVISI atas draf pending di atas (misalnya: "ambil dari bca", "bukan, itu ke spaylater", "ganti nominal 30rb", "ubah kategori ke makan", "pakai gopay aja", "tanggalnya kemarin", "judulnya kopi susu"), WAJIB klasifikasikan sebagai intent = "revise_pending" dan isi HANYA field yang diubah (boleh null untuk field yang tidak diubah). Jangan meminta ulang nominal jika user hanya merevisi dompet/kategori/judul.`
+Jika pesan pengguna terlihat seperti KOREKSI/REVISI/KLARIFIKASI atas draf pending di atas (misalnya: "ambil dari bca", "bukan, itu ke spaylater", "ganti nominal 30rb", "ubah kategori ke makan", "pakai gopay aja", "tanggalnya kemarin", "judulnya kopi susu", "ini bukan tagihan kartu kredit tapi pembelian pake kartu kredit", "bukan transfer, itu belanja pake cc"), WAJIB klasifikasikan sebagai intent = "revise_pending" dan isi HANYA field yang diubah (boleh null untuk field yang tidak diubah). Jangan meminta ulang nominal jika user hanya merevisi dompet/kategori/judul/tipe.
+Jika kamu mengubah tipe draf dari "transfer" menjadi "expense" atau "income", WAJIB juga pilih "category_name" yang paling cocok berdasarkan judul dari daftar kategori yang tersedia, dan set ambiguity.is_ambiguous = false bila dompet sudah jelas.`
     : '(Tidak ada draf pending aktif saat ini)';
 
   const ai = new GoogleGenAI({ apiKey });
@@ -620,9 +813,9 @@ ${pendingDraftText}
 
 Daftar Intent:
 1. "log_transaction": mencatat transaksi baru (pengeluaran, pemasukan, transfer antar dompet, atau bayar tagihan CC/PayLater).
-   Contoh: "mie ayam 25k shopeepay", "gojek kantor 18rb", "netflix 186rb cc", "gaji 10jt bca", "transfer 1jt bca ke blu", "bayar tagihan spaylater 1,2jt pakai bca".
-2. "revise_pending": merevisi draf transaksi pending aktif yang dibuat < 15 menit lalu.
-   Contoh: "ambil dari bca", "bukan, itu ke spaylater", "ganti nominal 30rb", "ubah kategori ke makan".
+   Contoh: "mie ayam 25k shopeepay", "gojek kantor 18rb", "netflix 186rb cc", "bayar makan pakai cc 150rb", "gesek cc 500rb beli sepatu", "gaji 10jt bca", "transfer 1jt bca ke blu", "bayar tagihan spaylater 1,2jt pakai bca".
+2. "revise_pending": merevisi atau mengklarifikasi draf transaksi pending aktif (termasuk draf klarifikasi ambiguitas) yang dibuat < 15 menit lalu.
+   Contoh: "ambil dari bca", "bukan, itu ke spaylater", "ganti nominal 30rb", "ubah kategori ke makan", "ini bukan tagihan kartu kredit tapi pembelian pake kartu kredit".
 3. "update_budget": mengubah batas budget bulanan kategori yang sudah ada.
    Contoh: "ubah budget makan jadi 2jt", "set budget kopi 300k".
    Isi: category_name, budget_limit.
@@ -645,17 +838,22 @@ ATURAN KETAT "transfer" VS "expense" (WAJIB):
   WAJIB set transaction_type = "expense", wallet_name = bank/dompet sumber (contoh "BCA"), destination_wallet_name = null, dan pilih category_name yang paling cocok (contoh "Keluarga & Orang Tua" jika tersedia).
 - Jika pesan menyebut biaya admin / BI-FAST (mis. "tf mama 300k admin 2500"), set amount = 300000 + 2500 = 302500 dan sebutkan biaya admin di ai_note.
 
-ATURAN PEMBAYARAN TAGIHAN / UTANG (WAJIB):
-- Jika pengguna membayar tagihan SPayLater atau Kartu Kredit (misal "bayar tagihan spaylater 1,2jt pakai bca" atau "bayar cc 500k dari bca"):
+ATURAN BELANJA PAKAI CC / PAYLATER VS BAYAR TAGIHAN CC / PAYLATER (SANGAT PENTING):
+- BELANJA / PEMBAYARAN PAKAI Kartu Kredit atau SPayLater (transaction_type = "expense"):
+  Frasa seperti "bayar dengan cc", "bayar pakai cc", "bayar pake cc", "pake kartu kredit", "gesek cc", "beli ... cc", "makan ... cc", "bayar tagihan listrik pakai cc":
+  WAJIB set transaction_type = "expense", wallet_name = "Kartu Kredit" (atau "SPayLater"), destination_wallet_name = null, pilih category_name yang cocok, dan set ambiguity.is_ambiguous = false.
+  JANGAN PERNAH diklasifikasikan sebagai "transfer" dan JANGAN PERNAH bertanya "dibayar dari dompet mana?".
+- BAYAR TAGIHAN / MELUNASI UTANG Kartu Kredit atau SPayLater (transaction_type = "transfer"):
+  HANYA jika pengguna secara eksplisit melunasi utang/tagihan kartu (mis. "bayar tagihan cc", "bayar hutang cc", "lunasin kartu kredit", "bayar bill spaylater", atau pesan berdiri sendiri seperti "bayar kartu kredit 500rb" / "bayar cc 500k dari bca" TANPA merchant/barang yang dibeli dan TANPA kata "dengan"/"pakai"/"pake" sebelum nama kartu):
   WAJIB set transaction_type = "transfer", wallet_name = bank/dompet sumber (contoh "BCA"), destination_wallet_name = "SPayLater" atau "Kartu Kredit", category_name = null.
   JANGAN dicatat sebagai "expense" agar tidak double-counting.
 
 ATURAN AMBIGUITAS (SANGAT PENTING — JANGAN MENEBAK):
 - Jika pengguna hanya menyebut "spay" atau "shopee" TANPA jelas menyebut "ShopeePay" atau "SPayLater", JANGAN menebak!
   Set ambiguity = { is_ambiguous: true, field: "wallet" (atau "destination_wallet" jika transfer ke sana), question: "Kamu maksud ShopeePay atau SPayLater?", options: ["ShopeePay", "SPayLater"] }.
-- Jika pengguna mencatat pembayaran tagihan CC/PayLater TANPA menyebut bank/dompet pembayar (misal "bayar tagihan spaylater 1,2jt"), JANGAN menebak!
+- HANYA untuk kasus BAYAR TAGIHAN / PELUNASAN UTANG CC/PayLater (bukan pembelian pakai CC/PayLater!) yang TIDAK menyebut bank/dompet pembayar (mis. "bayar tagihan spaylater 1,2jt" atau "bayar kartu kredit 500rb"):
   Set ambiguity = { is_ambiguous: true, field: "wallet", question: "Pembayaran tagihan ini diambil dari dompet mana?", options: [<daftar dompet bank/ewallet yang tersedia>] }.
-- Jika tidak ambigu, set ambiguity = { is_ambiguous: false, field: "wallet", question: "", options: [] }.
+- Jika tidak ambigu (termasuk semua pembelian yang memakai CC/SPayLater), set ambiguity = { is_ambiguous: false, field: "wallet", question: "", options: [] }.
 
 Daftar Dompet yang tersedia:
 ${walletNames}
@@ -781,11 +979,36 @@ Pesan pengguna:
         ? parsed.transaction_date
         : activePendingDraft.transaction_date;
 
+    const nextTitle =
+      parsed.title && parsed.title.trim()
+        ? parsed.title.trim().slice(0, 120)
+        : activePendingDraft.title;
+
     const matchedWallet = parsed.wallet_name
       ? matchWalletByName(parsed.wallet_name, wallets)
       : null;
-    const nextWalletId = matchedWallet?.id ?? activePendingDraft.wallet_id;
-    const nextWalletName = matchedWallet?.name ?? activePendingDraft.wallet_name;
+    let nextWalletId = matchedWallet?.id ?? activePendingDraft.wallet_id;
+    let nextWalletName = matchedWallet?.name ?? activePendingDraft.wallet_name;
+
+    if (
+      nextType === 'expense' &&
+      activePendingDraft.type === 'transfer' &&
+      !matchedWallet &&
+      isPayingWithCreditCard(text)
+    ) {
+      const creditWallet =
+        matchCreditWalletFromText(text, wallets) ??
+        wallets.find(
+          (w) =>
+            w.id === activePendingDraft.destination_wallet_id &&
+            (w.type === 'credit_card' || w.type === 'paylater')
+        ) ??
+        null;
+      if (creditWallet) {
+        nextWalletId = creditWallet.id;
+        nextWalletName = creditWallet.name;
+      }
+    }
 
     const matchedDest = parsed.destination_wallet_name
       ? matchWalletByName(parsed.destination_wallet_name, wallets)
@@ -808,11 +1031,11 @@ Pesan pengguna:
         nextCatName = cat.name;
       }
     }
-
-    const nextTitle =
-      parsed.title && parsed.title.trim()
-        ? parsed.title.trim().slice(0, 120)
-        : activePendingDraft.title;
+    if (nextType !== 'transfer' && !nextCatId) {
+      const fallbackCat = matchCategoryByName(parsed.category_name || nextTitle, nextType, categories);
+      nextCatId = fallbackCat?.id ?? null;
+      nextCatName = fallbackCat?.name ?? null;
+    }
 
     const revisionNote = parsed.ai_note?.trim()
       ? parsed.ai_note.trim()
@@ -836,8 +1059,10 @@ Pesan pengguna:
       text,
       draft: mergedDraft,
       wallets,
+      categories,
       rawAmbiguity: parsed.ambiguity,
       isRevision: true,
+      isReceipt: false,
       rawWalletName: parsed.wallet_name,
       rawDestWalletName: parsed.destination_wallet_name,
     });
@@ -1073,8 +1298,10 @@ Pesan pengguna:
     text,
     draft: initialDraft,
     wallets,
+    categories,
     rawAmbiguity: parsed.ambiguity,
     isRevision: false,
+    isReceipt: false,
     rawWalletName: parsed.wallet_name,
     rawDestWalletName: parsed.destination_wallet_name,
   });
@@ -1172,8 +1399,9 @@ ATURAN EKSTRAKSI (WAJIB):
    - ABAIKAN: subtotal sebelum diskon/pajak, nominal diskon saja, uang Tunai/Cash yang diserahkan, dan Kembalian/Change.
    - Jika tidak terbaca sama sekali, isi 0.
 3. "transaction_type":
-   - "transfer" HANYA jika tujuan pengiriman adalah salah satu dompet MILIK PENGGUNA SENDIRI di daftar dompet (${wallets.map((w) => w.name).join(', ')}), termasuk pembayaran tagihan Kartu Kredit / SPayLater.
-   - "expense" untuk struk belanja, makanan, QRIS merchant, langganan, ATAU bukti transfer bank ("Transfer Successful", BI-FAST, Virtual Account) ke ORANG LAIN, merchant, keluarga, pemilik kos, atau bank eksternal yang TIDAK ADA di daftar dompet (contoh caption "kasih mama", "bayar kos", atau bank luar seperti SeaBank/Mandiri/BRI).
+   - "expense" untuk SEMUA foto struk belanja merchant (restoran, kafe, mall, supermarket, toko ritel, makanan, QRIS merchant, langganan), TERMASUK jika struk atau caption menyebut dibayar memakai Kartu Kredit / SPayLater (contoh: "bayar dengan cc", "bayar pakai cc", "bayar pake cc", "pake kartu kredit", "gesek cc", "cc", "spaylater", Visa/Mastercard)! Untuk kasus ini, WAJIB set wallet_name = "Kartu Kredit" (atau "SPayLater"), destination_wallet_name = null, pilih category_name yang cocok, dan set ambiguity.is_ambiguous = false.
+   - "expense" juga untuk bukti transfer bank ("Transfer Successful", BI-FAST, Virtual Account) ke ORANG LAIN, merchant, keluarga, pemilik kos, atau bank eksternal yang TIDAK ADA di daftar dompet (contoh caption "kasih mama", "bayar kos", atau bank luar seperti SeaBank/Mandiri/BRI).
+   - "transfer" HANYA jika gambar benar-benar bukti transfer ke salah satu dompet MILIK PENGGUNA SENDIRI di daftar dompet (${wallets.map((w) => w.name).join(', ')}), ATAU bukti transfer pembayaran tagihan/pelunasan utang Kartu Kredit / SPayLater (BUKAN struk merchant) / caption eksplisit seperti "bayar tagihan cc", "lunasin kartu kredit", "bayar bill spaylater".
    - "income" untuk bukti uang masuk / transfer diterima / gaji masuk.
 4. "wallet_name":
    - Deteksi dari branding screenshot / metode pembayaran pada struk (m-BCA / myBCA -> "BCA", Blu -> "Blu", GoPay -> "GoPay", ShopeePay -> "ShopeePay", SPayLater -> "SPayLater", Kartu Kredit / Visa / Mastercard -> "Kartu Kredit") atau dari caption.
@@ -1189,6 +1417,7 @@ ATURAN AMBIGUITAS:
   Set ambiguity = { is_ambiguous: true, field: "wallet" (atau "destination_wallet"), question: "Kamu maksud ShopeePay atau SPayLater?", options: ["ShopeePay", "SPayLater"] }.
 - Jika dompet sumber pembayaran tidak terlihat di struk dan tidak disebutkan di caption:
   Set ambiguity = { is_ambiguous: true, field: "wallet", question: "Dompet pembayaran tidak terlihat jelas di struk. Dibayar pakai dompet mana?", options: [<daftar nama dompet>] }.
+- Jika caption atau struk sudah jelas menyebut CC/Kartu Kredit/SPayLater untuk pembelian merchant, JANGAN bertanya "Pembayaran tagihan dibayar dari dompet mana?" — set ambiguity = { is_ambiguous: false, field: "wallet", question: "", options: [] }.
 - Jika sudah jelas, set ambiguity = { is_ambiguous: false, field: "wallet", question: "", options: [] }.
 
 Daftar Dompet yang tersedia:
@@ -1272,7 +1501,10 @@ ${categoryNames}`;
       : today;
 
   const exactWalletMatch = matchWalletByName(parsed.wallet_name, wallets);
-  const matchedWallet = exactWalletMatch ?? fallbackWallet;
+  const captionCreditMatch = isPayingWithCreditCard(cleanCaption)
+    ? matchCreditWalletFromText(cleanCaption, wallets)
+    : null;
+  const matchedWallet = exactWalletMatch ?? captionCreditMatch ?? fallbackWallet;
   const matchedDest =
     txType === 'transfer'
       ? matchWalletByName(parsed.destination_wallet_name, wallets)
@@ -1303,14 +1535,19 @@ ${categoryNames}`;
     text: cleanCaption,
     draft: initialDraft,
     wallets,
+    categories,
     rawAmbiguity: parsed.ambiguity,
     isRevision: false,
+    isReceipt: true,
     rawWalletName: parsed.wallet_name,
     rawDestWalletName: parsed.destination_wallet_name,
   });
 
+  const hasResolvedWallet = Boolean(
+    exactWalletMatch || captionCreditMatch || guarded.draft.wallet_id !== initialDraft.wallet_id
+  );
   let finalAmbiguity = guarded.ambiguity;
-  if (!finalAmbiguity && !exactWalletMatch && wallets.length >= 2) {
+  if (!finalAmbiguity && !hasResolvedWallet && wallets.length >= 2) {
     finalAmbiguity = {
       is_ambiguous: true,
       field: 'wallet',
